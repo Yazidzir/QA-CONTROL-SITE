@@ -1,0 +1,8 @@
+flask
+waitress
+werkzeug
+openpyxl
+python-docx
+pypdf
+pypdfium2
+pillow

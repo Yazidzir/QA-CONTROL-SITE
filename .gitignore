@@ -1,0 +1,14 @@
+# Liste fermée : seul le code est envoyé sur GitHub.
+# Toutes les données du chantier (registre, RFI signés, essais, déclarations, photos, permis, comptes,
+# clé de session, journal, modèles officiels, sauvegardes, configuration) restent sur ce PC.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/*.py
+!/lancer.bat
+!/ouvrir_acces_reseau.bat
+!/fermer_acces_reseau.bat
+!/static_m/
+__pycache__/
+*.pyc
