@@ -311,10 +311,36 @@ def fill_word_fiche(template, out, rfi_ref, date_str, skid=None, ouvrage=None, i
     if coords is not None:
         if coords:
             fill_coordinates(d, coords)
+            if len(coords) <= 10:
+                compacter_fin(d)
         else:
             clear_coordinates(d)
     d.save(out)
     return notes
+
+
+def compacter_fin(d):
+    """Fiche d'une seule guérite : resserre la fin (paragraphes vides, interligne des signatures) pour que
+    les signatures restent sur la même page que le tableau."""
+    from docx.shared import Pt as _Pt
+    vu_tableau = False
+    for el in list(d.element.body.iterchildren()):
+        tag = el.tag.split("}")[1]
+        if tag == "tbl":
+            vu_tableau = True
+            continue
+        if not vu_tableau or tag != "p":
+            continue
+        txt = "".join(x.text or "" for x in el.iter() if x.tag.endswith("}t")).strip()
+        has_br = any(x.tag.endswith("}br") for x in el.iter())
+        if not txt and not has_br:
+            el.getparent().remove(el)
+    for p in d.paragraphs:
+        if "Chef Topographe" in p.text or "SIGNATURES" in p.text or "CONCLUSION" in p.text:
+            pf = p.paragraph_format
+            pf.space_before = _Pt(4)
+            pf.space_after = _Pt(2)
+            pf.line_spacing = 1.15
 
 
 def clear_coordinates(d):
@@ -407,9 +433,18 @@ def prepare(fiche_plan, work_dir, base, rfi_ref, date_str, short, inspecteur, do
             if fiche_plan.get("code") == "280" and f["id"] == "docx:topo":
                 coords, nums = coord_guerites(short)
                 if coords:
-                    ouvrage = "Guérite" + ("s " if len(nums) > 1 else " ") + "-".join(f"{n:02d}" for n in nums)
-                    notes.append(f"{f['label']} : coordonnées des guérites {', '.join(f'{n:02d}' for n in nums)} "
-                                 "(guérite + massif M1) reprises du fichier sentry_box.txt")
+                    notes.append(f"{f['label']} : une fiche par guérite ({', '.join(f'{n:02d}' for n in nums)}), "
+                                 "coordonnées guérite + massif M1 reprises du fichier sentry_box.txt")
+                    for n in nums:
+                        lignes = [r for r in coords if r[0][1:3] == f"{n:02d}"]
+                        if not lignes:
+                            continue
+                        out_g = os.path.join(work_dir, f"{base[:70]}_fiche{i}_G{n:02d}.docx")
+                        notes += fill_word_fiche(f["template"], out_g, rfi_ref, date_str, ouvrage=f"Guérite {n:02d}",
+                                                 inspecteur=inspecteur, coords=lignes)
+                        docs.append(out_g)
+                        pairs.append((out_g, os.path.splitext(out_g)[0] + ".pdf"))
+                    continue
                 else:
                     notes.append(f"{f['label']} : n° des guérites absents de l'objet – tableau des coordonnées vidé, "
                                  "à compléter (ou écrivez les n° dans l'objet, ex. « (05-06) »)")

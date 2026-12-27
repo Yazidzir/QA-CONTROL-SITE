@@ -12,6 +12,7 @@ import os
 import re
 import unicodedata
 
+import chemins
 DESKTOP = os.path.join(os.path.expanduser("~"), "Desktop")
 FILES = {"structure": "Celik_Takip_PV*.xlsx", "cable": "Suivi_Arrivages_Cables*.xlsx",
          "panneau": "Suivi_Conteneurs_Panneaux*.xlsx"}
@@ -27,7 +28,8 @@ def _n(s):
 def find_file(cfg, kind):
     """Fichier de suivi le plus récent : dossier configuré, sinon les dossiers « RAPPORT MENT… » du Bureau."""
     dirs = [cfg["dossier_suivi"]] if cfg.get("dossier_suivi") else \
-        [d for d in glob.glob(os.path.join(DESKTOP, "RAPPORT MENT*")) if os.path.isdir(d)]
+        [d for d in glob.glob(chemins.donnees("RAPPORT MENT*")) if os.path.isdir(d)] + \
+        [d for d in glob.glob(os.path.join(DESKTOP, "RAPPORT MENT*")) if os.path.isdir(d)]  # ancien emplacement
     files = [f for d in dirs for f in glob.glob(os.path.join(d, FILES[kind])) if not os.path.basename(f).startswith("~$")]
     return max(files, key=os.path.getmtime) if files else None
 
@@ -62,7 +64,7 @@ def _num(v):
 
 
 def _load(path, reader):
-    k = (path, os.path.getmtime(path))
+    k = (path, os.path.getmtime(path), reader.__name__)  # une entrée par lecteur (livraisons ≠ récapitulatif)
     if k not in _cache:
         import openpyxl
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
@@ -268,6 +270,8 @@ def register(app, load_config, scan_rfi_files, register_entries, template_info):
                 rfi_cache[k] = [(re.sub(r"^VP-25-030-|-R20$", "", r[0]), r[1]) for r in rows]
             out.append((f["num"], d, rfi_cache[k]))
         return out
+
+    app.extensions["suivi_structure_rfis"] = structure_rfis  # utilisé par la page « Suivis » (suivis_page.py)
 
     @app.route("/api/suivi")
     def api_suivi():

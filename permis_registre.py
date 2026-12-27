@@ -4,6 +4,8 @@ version est gardée dans le sous-dossier « anciennes versions » du dossier des
 """
 import datetime as dt
 import json
+
+import chemins
 import os
 import re
 import shutil
@@ -115,14 +117,17 @@ def details_all(folder):
         cache = {}
     out, changed = [], False
     for p in ptw.existing_permits(folder):
-        ent = cache.get(p["path"])
+        key = chemins.relatif(p["path"])  # relatif au dossier du générateur : le cache suit le dossier
+        ent = cache.get(key) or cache.pop(p["path"], None)
         if not ent or ent.get("mtime") != p["mtime"]:
             try:
                 t = "\n".join((pg.extract_text() or "") for pg in pypdf.PdfReader(p["path"]).pages[:1])
                 ent = {"mtime": p["mtime"], **lire_texte(t), "lisible": True}
             except Exception:
                 ent = {"mtime": p["mtime"], **{k: "" for k in FIELDS}, "lisible": False}
-            cache[p["path"]] = ent
+            changed = True
+        if cache.get(key) is not ent:
+            cache[key] = ent
             changed = True
         out.append({**p, **{k: v for k, v in ent.items() if k != "mtime"}})
     if changed:

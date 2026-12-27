@@ -9,7 +9,9 @@ Pas de fiche de contrôle Word ni de plan pour ces RFI.
 - Bons de réception : fichiers Excel « Bon de reception… » préparés à la main (Bureau\\Bon de reception, Bureau…),
   convertis en PDF par Excel.
 - Fiches techniques : bibliothèque modeles/fiches_techniques (réutilisables d'une livraison à l'autre).
-- PV et bons de livraison : importés à chaque RFI (PDF ou photo/scan JPG/PNG).
+- PV de réception : bibliothèque modeles/pv_reception + PV déjà joints aux anciens RFI, à choisir dans une liste
+  (un PV importé est gardé dans la bibliothèque).
+- Bons de livraison : importés à chaque RFI (PDF ou photo/scan JPG/PNG).
 Les pièces utilisées sont copiées dans <dossier de l'ouvrage>/pieces jointes/<nom du RFI>/.
 """
 import datetime as dt
@@ -24,11 +26,12 @@ import modeles
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 FT_DIR = os.path.join(modeles.DIR, "fiches_techniques")
+PV_DIR = os.path.join(modeles.DIR, "pv_reception")  # bibliothèque des PV de réception (réutilisables)
 STAGING = os.path.join(APP_DIR, "pieces_importees")
 DESKTOP = os.path.join(os.path.expanduser("~"), "Desktop")
-DEFAULT_BONS_DIRS = [os.path.join(DESKTOP, "Bon de reception"), DESKTOP,
-                     os.path.join(DESKTOP, "dossier et fiche technique")]
-FT_SEED = os.path.join(DESKTOP, "dossier et fiche technique")
+import chemins
+DEFAULT_BONS_DIRS = [chemins.donnees("Bon de reception"), chemins.donnees("dossier et fiche technique")]
+FT_SEED = chemins.donnees("dossier et fiche technique")
 ZONE = "champs photovoltaique (zone de stockage)"
 PRECAUTIONS = "Chariot élévateur / déchargement"
 EXTS = (".pdf", ".jpg", ".jpeg", ".png", ".xlsx")
@@ -107,7 +110,7 @@ def list_bons(cfg, num=None):
 
 # ------------------------------------------------------------------ bon de réception créé depuis la description
 BON_MODELE = os.path.join(modeles.DIR, "bon_reception_modele.xlsx")
-BON_MODELE_SRC = os.path.join(DESKTOP, "Bon de reception", "Bon de reception structure porteuse galvanisé Avril234.xlsx")
+BON_MODELE_SRC = chemins.donnees("Bon de reception", "Bon de reception structure porteuse galvanisé Avril234.xlsx")
 STRUCT_REF = "VP-25-030-{}-R20"  # P4-01 → VP-25-030-P4-01-R20 (référence des pièces de structure sur les bons)
 STRUCT_FOURNITURE = "Support de montage pour paneaux solaire photovoltaique"
 _NUM = r"(\d[\d\s.]*\d|\d)"
@@ -260,8 +263,80 @@ def list_ft(short=""):
     return out
 
 
+# fournisseurs des structures porteuses : nom affiché, motif cherché (texte sans accents, en minuscules)
+FOURNISSEURS = [("Nedjma", r"nedj"), ("Comath", r"comath"), ("Metgav", r"metg"), ("Bordj Steel", r"bordj|b ?steel"),
+                ("ACG", r"\ba\.? ?c\.? ?g\b"), ("Ozgun Vergo", r"vergo")]
+PV_FOURN = os.path.join(PV_DIR, "fournisseurs.json")  # PV de la bibliothèque → fournisseur (lu sur le PV)
+
+
+def fournisseur_de(text):
+    t = _n(text)
+    for nom, motif in FOURNISSEURS:
+        if re.search(motif, t):
+            return nom
+    return ""
+
+
+def _pv_fourn_map():
+    try:
+        import json
+        with open(PV_FOURN, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _pv_fourn_set(name, fournisseur):
+    import json
+    m = _pv_fourn_map()
+    m[name] = fournisseur
+    os.makedirs(PV_DIR, exist_ok=True)
+    tmp = PV_FOURN + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(m, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, PV_FOURN)
+
+
+_PV_PREFIX = re.compile(r"^2 PV de reception(?: \d+)? - ", re.I)
+_PV_STOP = {"reception", "materiel", "structure", "porteuse", "des", "les", "pour", "pieces", "piece"}
+
+
+def list_pv(cfg, short=""):
+    """Anciens PV de réception : bibliothèque + PV joints aux RFI déjà faits (sans doublon).
+    Les PV dont le nom partage un mot de l'objet (fournisseur : Comath, Bordj Steel, Nedjma…) sont en tête."""
+    words = {w for w in re.findall(r"[a-z0-9]{3,}", _n(short))} - _PV_STOP
+    seen, out = {}, []
+    fmap = _pv_fourn_map()
+    cands = [(p, "bibliothèque") for p in glob.glob(os.path.join(PV_DIR, "*")) if p.lower().endswith(EXTS[:4])]
+    for p in glob.glob(os.path.join(cfg["dossier_rfi"], "*", "pieces jointes", "*", "2 PV de reception*")):
+        if p.lower().endswith(EXTS[:4]):
+            cands.append((p, os.path.basename(os.path.dirname(p))))
+    for p, origine in cands:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        name = _PV_PREFIX.sub("", os.path.basename(p))
+        key = (name.lower(), st.st_size)
+        if key in seen:  # même PV utilisé par plusieurs RFI : une seule ligne, avec le RFI le plus récent
+            o = seen[key]
+            if origine != "bibliothèque" and o["origine"] != "bibliothèque" and st.st_mtime > o["mtime"]:
+                m = re.search(r"RFI-[A-Za-z0-9]+-[A-Za-z-]+-\d{3}-\d{3}", origine)
+                o.update(origine=origine, rfi=m.group(0) if m else "", mtime=st.st_mtime)
+            continue
+        m = re.search(r"RFI-[A-Za-z0-9]+-[A-Za-z-]+-\d{3}-\d{3}", origine)
+        fourn = (fmap.get(os.path.basename(p)) if origine == "bibliothèque" else "") or fournisseur_de(name + " " + origine)
+        o = {"path": p, "name": name, "origine": origine, "rfi": m.group(0) if m else "", "mtime": st.st_mtime,
+             "fournisseur": fourn,
+             "score": len(words & set(re.findall(r"[a-z0-9]{3,}", _n(name + " " + origine))))}
+        seen[key] = o
+        out.append(o)
+    out.sort(key=lambda x: (-x["score"], -x["mtime"]))
+    return out
+
+
 # ------------------------------------------------------------------ fichiers importés
-def save_upload(fs, kind, keep_ft=False):
+def save_upload(fs, kind, keep_ft=False, fournisseur=""):
     name = INVALID.sub(" ", os.path.basename(fs.filename or "")).strip()
     if not name.lower().endswith(EXTS):
         raise ValueError("Formats acceptés : PDF, JPG, PNG (et Excel pour le bon de réception)")
@@ -277,12 +352,21 @@ def save_upload(fs, kind, keep_ft=False):
         if not os.path.exists(dst):
             shutil.copy2(p, dst)
             p = dst
+    if kind == "pv" and keep_ft:  # PV importé : gardé dans la bibliothèque pour les prochains RFI
+        os.makedirs(PV_DIR, exist_ok=True)
+        dst = os.path.join(PV_DIR, name)
+        if not os.path.exists(dst):
+            shutil.copy2(p, dst)
+            p = dst
+            f = fournisseur_de(fournisseur or "") or fournisseur_de(name)
+            if f:
+                _pv_fourn_set(name, f)
     return p
 
 
 def allowed(path, cfg):
     p = os.path.normcase(os.path.abspath(path))
-    roots = [STAGING, FT_DIR, cfg["dossier_rfi"]] + bons_dirs(cfg)
+    roots = [STAGING, FT_DIR, PV_DIR, cfg["dossier_rfi"]] + bons_dirs(cfg)
     ok = any(p.startswith(os.path.normcase(os.path.abspath(r)) + os.sep) for r in roots)
     return ok and os.path.isfile(path) and p.endswith(EXTS)
 
@@ -359,7 +443,9 @@ def register(app, load_config):
             num = None
         return jsonify({"kind": kind, "zone": ZONE, "precautions": PRECAUTIONS,
                         "bons": list_bons(cfg, num) if kind else [],
-                        "ft": list_ft(request.args.get("short", "")) if kind == "materiel" else []})
+                        "ft": list_ft(request.args.get("short", "")) if kind == "materiel" else [],
+                        "pvs": list_pv(cfg, request.args.get("short", "")) if kind else [],
+                        "fournisseurs": [{"nom": n, "re": r} for n, r in FOURNISSEURS]})
 
     @app.route("/api/materiel/bon_apercu", methods=["POST"])
     def api_bon_apercu():
@@ -368,6 +454,71 @@ def register(app, load_config):
         info["no"] = next_bon_number(load_config())
         return jsonify(info)
 
+    import threading
+    _lock = threading.Lock()  # pdfium n'est pas sûr en multi-thread
+
+    @app.route("/materiel/voir")
+    def materiel_voir():
+        """Ouvre une pièce (PV, bon de livraison…) : PDF affiché page par page en images, photo telle quelle."""
+        import html
+        import urllib.parse
+        from flask import Response
+        path = request.args.get("path", "")
+        if not allowed(path, load_config()) or path.lower().endswith(".xlsx"):
+            return "Fichier introuvable", 404
+        q = urllib.parse.quote(path)
+        if path.lower().endswith(".pdf"):
+            import pypdfium2 as pdfium
+            with _lock:
+                pdf = pdfium.PdfDocument(path)
+                n = len(pdf)
+                pdf.close()
+            imgs = "".join(f'<img src="/api/materiel/voir_page?path={q}&p={i}" loading="lazy" alt="page {i + 1}">'
+                           for i in range(n))
+        else:
+            n = 1
+            imgs = f'<img src="/api/materiel/voir_page?path={q}&p=0" alt="photo">'
+        name = html.escape(os.path.basename(path))
+        return Response(f"""<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>{name}</title>
+<style>body{{margin:0;background:#525659;font-family:Segoe UI,Arial,sans-serif}}
+.bar{{position:sticky;top:0;background:#323639;color:#fff;padding:8px 12px;font-size:13px}}
+img{{display:block;margin:12px auto;max-width:min(100%,1000px);background:#fff;box-shadow:0 2px 8px #0006}}</style></head>
+<body><div class="bar">{name} — {n} page(s)</div>{imgs}</body></html>""", mimetype="text/html")
+
+    @app.route("/api/materiel/voir_page")
+    def materiel_voir_page():
+        import io
+        from flask import send_file
+        path = request.args.get("path", "")
+        if not allowed(path, load_config()) or path.lower().endswith(".xlsx"):
+            return jsonify({"error": "Fichier introuvable"}), 404
+        try:
+            p = int(request.args.get("p", 0))
+        except ValueError:
+            p = 0
+        if path.lower().endswith(".pdf"):
+            import pypdfium2 as pdfium
+            with _lock:
+                pdf = pdfium.PdfDocument(path)
+                try:
+                    if not 0 <= p < len(pdf):
+                        return jsonify({"error": "Page inexistante"}), 404
+                    page = pdf[p]
+                    w, h = page.get_size()
+                    img = page.render(scale=min(150 / 72, 3000 / max(w, h))).to_pil().convert("RGB")
+                finally:
+                    pdf.close()
+        else:
+            from PIL import Image, ImageOps
+            img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+            img.thumbnail((2400, 2400))
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=88)
+        buf.seek(0)
+        resp = send_file(buf, mimetype="image/jpeg")
+        resp.headers["Cache-Control"] = "private, max-age=3600"
+        return resp
+
     @app.route("/api/materiel/upload", methods=["POST"])
     def api_materiel_upload():
         f = request.files.get("file")
@@ -375,7 +526,7 @@ def register(app, load_config):
         if not f or kind not in ("bon", "pv", "ft", "bl"):
             return jsonify({"error": "Fichier ou type de pièce manquant"}), 400
         try:
-            p = save_upload(f, kind, request.form.get("keep") == "1")
+            p = save_upload(f, kind, request.form.get("keep") == "1", request.form.get("fournisseur", ""))
         except (ValueError, OSError) as e:
             return jsonify({"error": str(e)}), 400
         return jsonify({"path": p, "name": os.path.basename(p)})

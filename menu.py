@@ -10,7 +10,7 @@ from flask import Response, session, request
 import auth
 
 PAGES = {"/", "/registre", "/non-faits", "/champ-pv", "/plans", "/essais-beton", "/essais-compactage", "/guerites", "/implantation", "/ptw", "/permis-rfi", "/permis",
-         "/declarations", "/referentiel-chantier", "/panneaux", "/admin/utilisateurs"}
+         "/declarations", "/referentiel-chantier", "/panneaux", "/suivis", "/admin/utilisateurs", "/reglages"}
 
 TAG = b'<script src="/menu.js"></script>'
 
@@ -36,8 +36,10 @@ const GROUPES=[
  ['Chantier',[
   ['/declarations','📨','Déclarations chantier','traiter_declarations','dc'],
   ['/referentiel-chantier','🏗️','Ouvrages et types','traiter_declarations'],
-  ['/panneaux','🔢','Panneaux scannés','suivi_panneaux','pan']]],
+  ['/panneaux','🔢','Panneaux scannés','suivi_panneaux','pan'],
+  ['/suivis','📦','Suivi des réceptions','generateur']]],
  ['Administration',[
+  ['/reglages','⚙️','Réglages','admin'],
   ['/admin/utilisateurs','👤','Utilisateurs','admin']]]];
 const css=`
 :root{--sm-w:236px;--sm-mini:58px}

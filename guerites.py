@@ -56,6 +56,14 @@ def etape(name):
     return next((k for k, _, rx in ETAPES if re.search(rx, t)), "autre")
 
 
+def etapes_de(name):
+    """Étapes couvertes par un RFI : un RFI de radier qui cite les massifs couvre aussi l'étape Massif M1."""
+    e = etape(name)
+    if e == "radier" and re.search(r"massif", _n(name)):
+        return ["radier", "massif"]
+    return [e]
+
+
 def numeros(name):
     """N° des guérites écrits dans l'objet du RFI : « (08-09-10) », « guerite 12 ». « 4 guerites » n'en donne pas."""
     t = _n(re.sub(r"^RFI-[^_]*_", "", name))
@@ -81,7 +89,7 @@ def etat(register_entries, cfg, file_re, find_files):
         nums = lus or [int(x) for x in aff.get(key, [])]
         objet = re.sub(r"^RFI-[^_]*_\s*", "", e["name"]).strip()
         rfis.append({"key": key, "row": e["row"], "num": e["num"], "date": e["date"], "objet": objet,
-                     "etape": etape(e["name"]), "statut": statut, "guerites": nums,
+                     "etape": etape(e["name"]), "etapes": etapes_de(e["name"]), "statut": statut, "guerites": nums,
                      "source": "objet" if lus else ("saisie" if nums else "a_preciser"),
                      "nb_annonce": (lambda m: int(m.group(1)) if m else None)(re.search(r"(\d+)\s*gu[ée]r", objet, re.I)),
                      "signe": signes.view_url(s["path"]) if s else None})
@@ -89,9 +97,10 @@ def etat(register_entries, cfg, file_re, find_files):
     rang = {"signe": 3, "cree": 2, "non_fait": 1}
     for r in rfis:
         for n in r["guerites"]:
-            cur = gs[n]["etapes"].get(r["etape"])
-            if not cur or rang[r["statut"]] > rang[cur["statut"]]:
-                gs[n]["etapes"][r["etape"]] = {"statut": r["statut"], "rfi": r["key"], "date": r["date"]}
+            for et in r["etapes"]:
+                cur = gs[n]["etapes"].get(et)
+                if not cur or rang[r["statut"]] > rang[cur["statut"]]:
+                    gs[n]["etapes"][et] = {"statut": r["statut"], "rfi": r["key"], "date": r["date"]}
     return {"rfis": rfis, "guerites": list(gs.values()), "schema": _load(SCHEMA, {}), "coord": _load(COORD, None),
             "etapes": [{"key": k, "nom": nom} for k, nom, _ in ETAPES] + [{"key": "autre", "nom": "Autres travaux"}],
             "ordre": ORDRE_AFFICHE}
@@ -187,6 +196,8 @@ h2{font-size:16px;margin:0 0 8px}.small{color:var(--mut);font-size:12.5px}
 .st .v{font-size:19px;font-weight:700}.st .l{font-size:11.5px;color:var(--mut)}
 svg{width:100%;height:auto;display:block;background:#fbfcfe;border-radius:8px}
 .g{cursor:pointer}.g:hover circle.c{stroke-width:3.5}
+#tip{position:fixed;display:none;z-index:50;pointer-events:none;background:#fff;border:1px solid #c9cfd9;border-radius:8px;box-shadow:0 6px 20px #0003;padding:9px 12px;font-size:12.5px;width:max-content;max-width:95vw}
+#tip table{border-collapse:collapse}#tip td{padding:2px 8px 2px 0;border:0;white-space:nowrap}#tip i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:-1px}
 .lg{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;margin-top:10px;align-items:center}
 .lg i{display:inline-block;width:14px;height:14px;border-radius:50%;vertical-align:-2px;margin-right:5px;border:1px solid #0002}
 table{width:100%;border-collapse:collapse;font-size:13px}
@@ -210,7 +221,8 @@ input{padding:6px 9px;border:1px solid var(--line);border-radius:6px;font:inheri
 <div class="grid">
  <div class="card"><h2>Schéma <span class="small" id="sub"></span></h2><div id="svgBox"></div>
   <div class="lg" id="legend"></div>
-  <p class="small" style="margin:8px 0 0">Couleur = dernière étape atteinte. Anneau vert : tous les RFI de la guérite sont signés · anneau orange : au moins un RFI en attente de signature. Cliquez sur une guérite pour le détail.</p></div>
+<div id="tip"></div>
+  <p class="small" style="margin:8px 0 0">Contour épais : tous les RFI de la guérite sont signés · contour fin : au moins un RFI reste à faire signer (voir le tableau). Cliquez sur une guérite pour le détail.</p></div>
  <div class="card" id="det"><h2>Détail</h2><p class="small">Cliquez sur une guérite du schéma ou du tableau.</p></div>
 </div>
 <div class="card"><h2>Tableau d'avancement</h2><div style="overflow:auto"><table id="tab"></table></div>
@@ -222,12 +234,27 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const api=async(u,o)=>{const r=await fetch(u,o);if(r.status===401){location.href='/login';throw new Error('Session expirée')}const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j};
 const pad=n=>String(n).padStart(2,'0'),p3=n=>String(n).padStart(3,'0');
-const COUL={aucune:'#ffffff',implantation:'#cfe3ff',radier:'#7fb0ee',poteaux:'#3d7fd8',longrines:'#6a4fc8',massif:'#2e9e64',autre:'#9aa3b2'};
+const COUL={aucune:'#ffffff',implantation:'#ffe14d',radier:'#ff9f1c',poteaux:'#0096d6',longrines:'#7a3fd1',massif:'#1e9e4a',autre:'#9aa3b2'};
 const STN={signe:'signé',cree:'créé, à faire signer',non_fait:'pas encore fait'};
 let D=null,SEL=null,FILTRE=null;
 const ETN=k=>(D.etapes.find(e=>e.key===k)||{nom:k}).nom;
+const ET5=['implantation','radier','poteaux','longrines','massif'];
 function derniere(g){let d=null;D.ordre.forEach(k=>{if(k!=='autre'&&g.etapes[k])d=k});return d}
+// étape atteinte = dernière étape faite sans trou depuis l'implantation (une étape sautée arrête la progression)
+function atteinte(g){let d=null;for(const k of ET5){if(g.etapes[k])d=k;else break}return d||(g.etapes.autre?'autre':null)}
+const manquantes=g=>ET5.filter(k=>!g.etapes[k]);
+function arcs(cx,cy,g){let s='';const r=21.5;ET5.forEach((k,i)=>{const a0=(-90+i*72+5)*Math.PI/180,a1=(-90+i*72+67)*Math.PI/180;
+  s+=`<path d="M${cx+r*Math.cos(a0)},${cy+r*Math.sin(a0)} A${r},${r} 0 0 1 ${cx+r*Math.cos(a1)},${cy+r*Math.sin(a1)}" fill="none" stroke="${g.etapes[k]?COUL[k]:'#dde1e7'}" stroke-width="5" stroke-linecap="butt"></path>`});return s}
 function anneau(g){const v=Object.values(g.etapes);if(!v.length)return null;return v.every(x=>x.statut==='signe')?'#16794a':'#e08a1e'}
+function tipShow(ev,n){const g=D.guerites.find(x=>x.num===n);if(!g)return;const d=atteinte(g),m=manquantes(g);
+  const lignes=ET5.map(k=>{const e=g.etapes[k];return `<tr><td><i style="background:${COUL[k]}"></i>${esc(ETN(k))}</td><td>${e?`<b style="color:#16794a">✔</b> RFI ${esc(e.rfi)} <span style="color:#6b7280">du ${esc(e.date)}</span> · ${e.statut==='signe'?'<b style="color:#16794a">signé</b>':'<span style="color:#b25b00">'+esc(STN[e.statut])+'</span>'}`:'<b style="color:#b42318">✘ pas fait</b>'}</td></tr>`}).join('');
+  const autre=g.etapes.autre?`<tr><td>Autres travaux</td><td>RFI ${esc(g.etapes.autre.rfi)}</td></tr>`:'';
+  const pied=!Object.keys(g.etapes).length?'Aucun RFI pour cette guérite.':(m.length?`<b style="color:#b42318">Manque : ${m.map(k=>esc(ETN(k))).join(', ')}</b>`:(ET5.every(k=>g.etapes[k].statut==='signe')?'<b style="color:#16794a">Toutes les étapes sont signées — prête pour la pose</b>':'<b style="color:#16794a">Toutes les étapes ont un RFI</b> <span style="color:#b25b00">— prête pour la pose une fois les RFI signés</span>'));
+  const el=$('tip');el.innerHTML=`<div style="font-weight:700;font-size:14px;margin-bottom:4px">Guérite ${pad(n)}${d?` <span style="font-weight:400;color:#6b7280">· étape atteinte : ${esc(ETN(d))}</span>`:''}</div><table>${lignes}${autre}</table><div style="margin-top:5px">${pied}</div>`;
+  el.style.display='block';tipMove(ev)}
+function tipMove(ev){const el=$('tip');if(el.style.display!=='block')return;const w=el.offsetWidth,h=el.offsetHeight;
+  let x=ev.clientX+16,y=ev.clientY+16;if(x+w>innerWidth-8)x=ev.clientX-w-16;if(y+h>innerHeight-8)y=ev.clientY-h-16;el.style.left=Math.max(8,x)+'px';el.style.top=Math.max(8,y)+'px'}
+function tipHide(){$('tip').style.display='none'}
 async function load(){D=await api('/api/guerites');render()}
 function render(){
   const G=D.guerites,cols=D.ordre.filter(k=>k==='autre'?G.some(g=>g.etapes.autre):true).filter(k=>G.some(g=>g.etapes[k])||['implantation','radier','poteaux','longrines','massif'].includes(k));
@@ -243,13 +270,13 @@ function render(){
     <button class="btn" onclick="affecter('${r.key}')">Enregistrer</button> ${r.source==='saisie'?'<span class="pill p-signe">saisi</span>':'<span class="pill p-non_fait">à préciser</span>'}</td></tr>`).join('')}</table></div>`:'';
   drawSvg();
   // légende
-  $('legend').innerHTML=['aucune',...cols.filter(k=>k!=='autre')].map(k=>`<span><i style="background:${COUL[k]}"></i>${k==='aucune'?'Pas commencée':esc(ETN(k))}</span>`).join('');
+  $('legend').innerHTML=['aucune',...cols.filter(k=>k!=='autre')].map(k=>`<span><i style="background:${COUL[k]}"></i>${k==='aucune'?'Pas commencée':esc(ETN(k))}</span>`).join('')+'<span class="small" style="flex-basis:100%">Rond = étape atteinte (sans étape sautée). Anneau autour = les 5 étapes dans l\'ordre en partant du haut : en couleur = faite, en gris = manque.</span>';
   $('sub').textContent=FILTRE?`· en rouge : guérites sans « ${ETN(FILTRE)} »`:'';
   // tableau
-  $('tab').innerHTML=`<thead><tr><th>Guérite</th>${cols.map(k=>`<th>${esc(ETN(k))}</th>`).join('')}<th>Dernière étape</th></tr></thead><tbody>`+
+  $('tab').innerHTML=`<thead><tr><th>Guérite</th>${cols.map(k=>`<th>${esc(ETN(k))}</th>`).join('')}<th>Étape atteinte</th></tr></thead><tbody>`+
     G.map(g=>`<tr class="${SEL===g.num?'sel':''}" onclick="pick(${g.num})" style="cursor:pointer"><td><b>Guérite ${pad(g.num)}</b></td>${cols.map(k=>{const e=g.etapes[k];
       return `<td>${e?`<span class="cell ${e.statut}" title="${esc(e.rfi)} du ${esc(e.date)} — ${STN[e.statut]}"></span> <span class="small">${esc(e.rfi.replace('280-',''))}</span>`:'<span class="small">—</span>'}</td>`}).join('')}
-      <td>${derniere(g)?esc(ETN(derniere(g))):'<span class="small">pas commencée</span>'}</td></tr>`).join('')+'</tbody>';
+      <td>${atteinte(g)?esc(ETN(atteinte(g))):'<span class="small">pas commencée</span>'}${atteinte(g)&&manquantes(g).length?` <span class="small">(manque : ${manquantes(g).map(k=>esc(ETN(k))).join(', ')})</span>`:''}</td></tr>`).join('')+'</tbody>';
   $('rfis').innerHTML=`<thead><tr><th>RFI</th><th>Date</th><th>Objet</th><th>Étape</th><th>Guérites</th><th>Statut</th></tr></thead><tbody>`+
     D.rfis.map(r=>`<tr><td><b>280-${p3(r.num)}</b></td><td>${esc(r.date)}</td><td>${esc(r.objet)}</td><td>${esc(ETN(r.etape))}</td>
     <td>${r.guerites.length?r.guerites.map(pad).join(', '):'<span class="pill p-non_fait">à préciser</span>'}${r.source==='saisie'?' <span class="small">(saisi)</span>':''}</td>
@@ -276,18 +303,19 @@ function drawSvg(){
     clo.forEach((ch,i)=>{s+=`<polyline points="${ch.map(p=>p.join(',')).join(' ')}" fill="none" stroke="${i?'#8a94a6':'#1d2330'}" stroke-width="${i?1.2:2.2}" stroke-linejoin="round"/>`});
   }else s+=`<polygon points="${ks.map(k=>S[k].join(',')).join(' ')}" fill="#eef2f7" stroke="#1d2330" stroke-width="2.2" stroke-linejoin="round"/>`;
   s+=`<text x="${x0+w/2}" y="${y0+h/2}" text-anchor="middle" font-size="16" fill="#9aa3b2">Centrale PV — clôture</text>`;
-  for(const g of D.guerites){const p=S[g.num];if(!p)continue;const d=derniere(g),an=anneau(g);
+  for(const g of D.guerites){const p=S[g.num];if(!p)continue;const d=atteinte(g),an=anneau(g);
     const manque=FILTRE&&!g.etapes[FILTRE];
-    s+=`<g class="g" onclick="pick(${g.num})"><title>Guérite ${pad(g.num)} — ${d?ETN(d):'pas commencée'}</title>
-      ${SEL===g.num?`<circle cx="${p[0]}" cy="${p[1]}" r="23" fill="none" stroke="#1f5fbf" stroke-width="3" stroke-dasharray="4 3"/>`:''}
-      <circle class="c" cx="${p[0]}" cy="${p[1]}" r="16" fill="${COUL[d||'aucune']}" stroke="${manque?'#d92d20':an||'#8a94a6'}" stroke-width="${manque||an?3:1.5}"/>
-      <text x="${p[0]}" y="${p[1]+4.5}" text-anchor="middle" font-size="12.5" font-weight="700" fill="${['poteaux','longrines','massif'].includes(d)?'#fff':'#1d2330'}">${pad(g.num)}</text></g>`}
+    s+=`<g class="g" onclick="pick(${g.num})" onmouseenter="tipShow(event,${g.num})" onmousemove="tipMove(event)" onmouseleave="tipHide()">
+      ${SEL===g.num?`<circle cx="${p[0]}" cy="${p[1]}" r="28" fill="none" stroke="#1f5fbf" stroke-width="3" stroke-dasharray="4 3"/>`:''}
+      ${arcs(p[0],p[1],g)}
+      <circle class="c" cx="${p[0]}" cy="${p[1]}" r="16" fill="${COUL[d||'aucune']}" stroke="${manque?'#d92d20':'#1d2330'}" stroke-width="${manque?3:an==='#16794a'?3:1.2}"/>
+      <text x="${p[0]}" y="${p[1]+4.5}" text-anchor="middle" font-size="12.5" font-weight="700" fill="${['poteaux','longrines','massif','autre'].includes(d)?'#fff':'#1d2330'}">${pad(g.num)}</text></g>`}
   $('svgBox').innerHTML=s+'</svg>';
 }
 function pick(n){SEL=n;render();if(innerWidth<1100)$('det').scrollIntoView({behavior:'smooth'})}
 function detail(n){
   const g=D.guerites.find(x=>x.num===n),R=D.rfis.filter(r=>r.guerites.includes(n));
-  $('det').innerHTML=`<h2>Guérite ${pad(n)}</h2><div class="small" style="margin-bottom:8px">${derniere(g)?'Dernière étape : <b>'+esc(ETN(derniere(g)))+'</b>':'Aucun RFI pour cette guérite.'}${['implantation','radier','poteaux','longrines','massif'].every(k=>g.etapes[k])?' · <b style="color:#2e9e64">Prête pour la pose de la guérite préfabriquée</b>':''}</div>
+  $('det').innerHTML=`<h2>Guérite ${pad(n)}</h2><div class="small" style="margin-bottom:8px">${atteinte(g)?'Étape atteinte : <b>'+esc(ETN(atteinte(g)))+'</b>':'Aucun RFI pour cette guérite.'}${Object.keys(g.etapes).length&&manquantes(g).length?' · <b style="color:#b42318">Manque : '+manquantes(g).map(k=>esc(ETN(k))).join(', ')+'</b>':''}${['implantation','radier','poteaux','longrines','massif'].every(k=>g.etapes[k])?' · <b style="color:#2e9e64">Prête pour la pose de la guérite préfabriquée</b>':''}</div>
    <table><tbody>${D.ordre.filter(k=>k!=='autre'||g.etapes.autre).map(k=>{const e=g.etapes[k];const rs=R.filter(r=>r.etape===k);
      return `<tr><td style="width:44%"><b>${esc(ETN(k))}</b></td><td>${rs.length?rs.map(r=>`<div><span class="pill p-${r.statut}">${STN[r.statut]}</span> <b>280-${p3(r.num)}</b> <span class="small">du ${esc(r.date)}</span>${r.signe?` · <a class="l" target="_blank" href="${esc(r.signe)}">voir signé</a>`:''}${r.source==='saisie'?' <span class="small">(guérites saisies)</span>':''}</div>`).join(''):'<span class="small">—</span>'}</td></tr>`}).join('')}</tbody></table>${coordBloc(n)}`;
 }

@@ -14,7 +14,8 @@ import reseau
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TEMPLATE = os.path.join(APP_DIR, "modeles", "PTW_modele.docx")
-DEFAULT_PTW_DIR = r"C:\Users\hp\Desktop\PTW\PTW 2026"
+import chemins
+DEFAULT_PTW_DIR = chemins.donnees("PTW", "PTW 2026")
 
 EERR = ("-Doit être joint une évaluation des risques (EERR) et/ou analyse de sécurité du travail (AST) "
         "à la demande du permis de travail sera jointe.")
@@ -294,8 +295,8 @@ def permit_index(folder):
         cache = {}
     out, changed = [], False
     for p in existing_permits(folder):
-        key = p["path"]
-        ent = cache.get(key)
+        key = chemins.relatif(p["path"])  # relatif au dossier du générateur : le cache suit le dossier
+        ent = cache.get(key) or cache.pop(p["path"], None)
         if not ent or ent.get("mtime") != p["mtime"]:
             ent = {"mtime": p["mtime"], "zone": "", "debut": None, "fin": None}
             try:

@@ -43,7 +43,10 @@ import plans_page
 import registre_page
 import signes
 import suivi
+import suivis_page
 import structures
+import chemins
+import reglages
 import ptw
 import reseau
 
@@ -51,11 +54,13 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 BACKUP_DIR = os.path.join(APP_DIR, "sauvegardes_registre")
 
+# chemins relatifs au dossier du générateur (voir chemins.py) : le dossier peut être copié ailleurs tel quel
 DEFAULT_CONFIG = {
-    "dossier_rfi": r"C:\Users\hp\Desktop\RFI impr",
-    "registre": r"C:\Users\hp\Desktop\aout registre suivi RFI n2 automatique)(Récupération automatique)(Récupération automatique).xlsx",
+    "dossier_rfi": os.path.join("donnees", "RFI impr"),
+    "registre": "registre suivi RFI - copie du 10-12-2026.xlsx",
     "feuille_registre": "RFI_Att",
 }
+CHEMINS_CONFIG = ("dossier_rfi", "registre", "dossier_ptw", "modele_ptw", "dossier_suivi")
 
 FILE_RE = re.compile(r"RFI-[A-Za-z0-9]+-((?:P-)?[A-Za-z]{2,4})-(\d{3})-(\d{3})", re.I)
 INVALID_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
@@ -73,6 +78,9 @@ def load_config():
             cfg.update(json.load(f))
     else:
         save_config(cfg)
+    for k in CHEMINS_CONFIG:
+        if cfg.get(k):
+            cfg[k] = chemins.absolu(cfg[k])
     # fichiers que le navigateur (PC principal ou autre PC du réseau) a le droit d'ouvrir
     reseau.set_roots([cfg["dossier_rfi"], cfg["registre"], cfg.get("dossier_ptw", ptw.DEFAULT_PTW_DIR),
                       modeles.DIR, EXPORT_DIR, os.path.join(APP_DIR, "test"), signes.DIR, essais_beton.DIR, essais_compactage.DIR])
@@ -80,6 +88,7 @@ def load_config():
 
 
 def save_config(cfg):
+    cfg = {k: (chemins.relatif(v) if k in CHEMINS_CONFIG and v else v) for k, v in cfg.items()}
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 
@@ -153,7 +162,9 @@ def register_entries(cfg):
     # Lecture seule : n° de ligne négatif (-n = ligne n de cette feuille), jamais modifiée par le script.
     fs = cfg.get("feuille_signes", "Suivi RFI_ Signé")
     if fs in wb.sheetnames:
-        deja = {(e["code"], e["num"]) for e in out}
+        # même RFI sur les deux feuilles = même discipline + ouvrage + n° (P-GC-825-001 ≠ IP-825-001)
+        _d = lambda x: str(x or "").upper().replace("-", "").replace(" ", "")
+        deja = {(_d(e["disc"]), e["code"], e["num"]) for e in out}
         for i, r in enumerate(wb[fs].iter_rows(min_row=2, max_col=6, values_only=True), start=2):
             r = list(r) + [None] * (6 - len(r))
             g, disc, code, num, date, name = r[:6]
@@ -164,7 +175,7 @@ def register_entries(cfg):
             except (TypeError, ValueError):
                 code = str(code or "").strip()
             num = int(num) if isinstance(num, (int, float)) else None
-            if (code, num) in deja:
+            if (_d(disc), code, num) in deja:
                 continue
             out.append({"row": -i, "disc": str(disc or "").strip(), "code": code, "num": num,
                         "date": date.strftime("%d/%m/%Y") if isinstance(date, dt.datetime) else (str(date) if date else ""),
@@ -733,6 +744,10 @@ def _generate():
     short = (d.get("short") or "").strip()
     if not short:
         return jsonify({"error": "La description est obligatoire"}), 400
+    if (code == "280" and not d.get("sans_massif") and re.search(r"radier", short, re.I)
+            and not re.search(r"massif", short, re.I)):
+        # guérites : le radier et les massifs M1 des mêmes guérites sont réceptionnés dans le même RFI
+        short = re.sub(r"(radiers?)", r"\1 et massifs M1", short, count=1, flags=re.I)
     folder = d.get("folder") or os.path.dirname(tpl)
     if not os.path.isdir(folder):
         return jsonify({"error": f"Dossier de sortie introuvable : {folder}"}), 400
@@ -868,7 +883,8 @@ def _generate():
         try:
             sv = mat["suivi"]
             sdate = dt.date.fromisoformat(sv["date"]) if sv.get("date") else date
-            result["suivi"] = structures.ecrire(cfg, f"{code}-{num:03d}", sdate, sv["lignes"], sv.get("fournisseur", ""))
+            ok, msg = structures.ecrire_ou_attendre(cfg, f"{code}-{num:03d}", sdate, sv["lignes"], sv.get("fournisseur", ""))
+            result["suivi" if ok else "suivi_error"] = msg if ok else f"Tableau de suivi pas encore mis à jour : {msg}"
         except Exception as e:
             result["suivi_error"] = f"Tableau de suivi non mis à jour : {e}"
 
@@ -888,6 +904,10 @@ def _generate():
                 fiche_notes.append(f"Attention : le RFI s'imprime sur {rfi_pages} pages au lieu de 2 — vérifiez la "
                                    f"mise en page (zone d'impression / sauts de page) du modèle {os.path.basename(tpl)}")
             merge_pdfs([combined] + joined, combined)
+            try:
+                pdf_en_images(combined)  # l'imprimante du chantier n'imprime que les PDF faits d'images
+            except Exception as e:
+                fiche_notes.append(f"PDF laissé en texte (conversion en images impossible : {e})")
             result["pdf"] = combined
             result["pdf_name"] = os.path.basename(combined)
             to_open = combined
@@ -920,6 +940,8 @@ OUVRAGE_ZONE = {"100": "tranchées et manholes", "280": "guérites", "410": "fos
 def permit_zone(emplacement, short, code=""):
     """Zone du permis = emplacement de l'ouvrage (case Emplacement du RFI) + endroit précis tiré de la description."""
     base = (emplacement or "").split(":", 1)[-1].strip()
+    if code == "410" and re.search(r"(?i)pare[\s-]*(?:a[\s-]*)?feu|para[\s-]*feu|par\s+a\s+feu", short or ""):
+        return "Zone Avant Poste (mur pare-feu transformateurs 220/30 kV)"  # le mur pare-feu est à l'avant-poste
     found = [OUVRAGE_ZONE[code]] if code in OUVRAGE_ZONE and re.search(r"(?i)champs?\s+photo|pv zone", base) else []
     for rx in LOC_PATTERNS:
         for m in re.finditer(rx, short, re.I):
@@ -1066,6 +1088,24 @@ def reduire_a3(writer):
     return n
 
 
+def pdf_en_images(path, dpi=200):
+    """Remplace le PDF par une version où chaque page est une image (même format de page) : l'imprimante du chantier
+    s'arrête sur les PDF mêlant pages Excel, permis scanné et plans vectoriels, mais imprime toujours les PDF images."""
+    import io
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(path)
+    try:
+        imgs = [doc[i].render(scale=dpi / 72).to_pil().convert("RGB") for i in range(len(doc))]
+    finally:
+        doc.close()
+    if not imgs:
+        return
+    buf = io.BytesIO()
+    imgs[0].save(buf, format="PDF", save_all=True, append_images=imgs[1:], resolution=dpi, quality=90)
+    with open(path, "wb") as f:
+        f.write(buf.getvalue())
+
+
 def merge_pdfs(paths, out_path):
     import io
     import pypdf
@@ -1137,6 +1177,7 @@ signes.register(app)
 plans_page.register(app, load_config, scan_rfi_files, systems_summary)
 declarations.register(app, load_config, scan_rfi_files, systems_summary)
 panneaux.register(app)
+reglages.register(app, load_config, save_config)
 referentiel.register(app, load_config, scan_rfi_files, systems_summary)
 materiel.register(app, load_config)
 structures.register(app, load_config)
@@ -1146,6 +1187,7 @@ guerites.register(app, load_config, register_entries, FILE_RE, non_faits.find_fi
 implantation.register(app, load_config, register_entries, FILE_RE, non_faits.find_files, ptw.docx_to_pdf_many)
 menu.register(app)  # menu latéral commun à toutes les pages
 suivi.register(app, load_config, scan_rfi_files, register_entries, template_info)
+suivis_page.register(app, load_config)
 
 
 # ---------------------------------------------------------------- page
@@ -1186,10 +1228,11 @@ dialog{border:1px solid var(--line);border-radius:10px;width:min(640px,92vw)}dia
 #pjBox label{text-transform:none;letter-spacing:0;font-size:12.5px;font-weight:400}
 </style></head><body>
 <header><h1>Générateur de RFI</h1><span class="small" id="regInfo" style="color:#aab3c5"></span><span class="sp"></span>
-<button onclick="location.href='/registre'">Registre</button><button onclick="location.href='/champ-pv'">Champ PV</button><button onclick="location.href='/plans'">Plans</button><button onclick="location.href='/essais-beton'">Essais béton</button><button onclick="location.href='/essais-compactage'">Essais compactage</button><button onclick="location.href='/non-faits'">RFI non faits <b id="nfCount" style="color:#ffb4ab"></b></button><button onclick="location.href='/declarations'">Déclarations chantier <b id="dcCount" style="color:#ffd58a"></b></button><button id="panBtn" onclick="location.href='/panneaux'">Panneaux scannés <b id="panCount" style="color:#ffd58a"></b></button><button onclick="location.href='/ptw'">Permis de travail</button><button onclick="location.href='/permis-rfi'">Permis d'un RFI</button><button onclick="location.href='/permis'">Registre des permis</button><button onclick="runCheck()">Contrôle de cohérence</button><button onclick="openCfg()" class="localOnly">Paramètres</button>
+<button onclick="location.href='/registre'">Registre</button><button onclick="location.href='/champ-pv'">Champ PV</button><button onclick="location.href='/plans'">Plans</button><button onclick="location.href='/essais-beton'">Essais béton</button><button onclick="location.href='/essais-compactage'">Essais compactage</button><button onclick="location.href='/non-faits'">RFI non faits <b id="nfCount" style="color:#ffb4ab"></b></button><button onclick="location.href='/declarations'">Déclarations chantier <b id="dcCount" style="color:#ffd58a"></b></button><button id="panBtn" onclick="location.href='/panneaux'">Panneaux scannés <b id="panCount" style="color:#ffd58a"></b></button><button onclick="location.href='/ptw'">Permis de travail</button><button onclick="location.href='/permis-rfi'">Permis d'un RFI</button><button onclick="location.href='/permis'">Registre des permis</button><button onclick="runCheck()">Contrôle de cohérence</button><button id="regBtn" style="display:none" onclick="location.href='/reglages'">⚙ Réglages</button>
 <button id="adminBtn" style="display:none" onclick="location.href='/admin/utilisateurs'">Utilisateurs</button>
 <span class="small" style="color:#aab3c5">👤 <b id="meName" style="color:#fff"></b></span>
 <button onclick="$('pwdDlg').showModal()">Mot de passe</button><button onclick="location.href='/logout'">Déconnexion</button></header>
+<div id="suiviBan" hidden style="margin:10px 16px 0;padding:10px 14px;border-radius:8px;background:#fdecea;border:1px solid #f1b0a8;color:#8a1c12;font-size:14px"></div>
 <dialog id="pwdDlg" style="border:1px solid #d9dee7;border-radius:10px;padding:20px;width:min(360px,92vw)">
  <h3 style="margin-top:0">Changer mon mot de passe</h3>
  <label>Ancien mot de passe</label><input id="pwOld" type="password" autocomplete="current-password">
@@ -1288,7 +1331,7 @@ const pad=n=>String(n).padStart(3,'0');
 async function init(){
   $('date').value=new Date().toISOString().slice(0,10);
   CFG=await api('/api/config');
-  const ME=await api('/api/me');$('meName').textContent=ME.nom;$('adminBtn').style.display=ME.admin?'':'none';
+  const ME=await api('/api/me');window.ME_ADMIN=!!ME.admin;$('regBtn').style.display=ME.admin?'':'none';$('meName').textContent=ME.nom;$('adminBtn').style.display=ME.admin?'':'none';
   if(!ME.droits.includes('suivi_panneaux'))$('panBtn').style.display='none';
   else api('/api/panneaux/rapports').then(j=>$('panCount').textContent=j.nouveaux?'('+j.nouveaux+' rapport'+(j.nouveaux>1?'s':'')+')':'').catch(()=>{});
   if(!ME.droits.includes('traiter_declarations'))document.querySelector("[onclick=\"location.href='/declarations'\"]").style.display='none';
@@ -1303,11 +1346,32 @@ async function init(){
   const P=new URLSearchParams(location.search);
   if(P.get('sys')&&systems.some(s=>s.code===P.get('sys')))$('sys').value=P.get('sys');
   await loadSystem();
-  if(P.get('row')||P.get('short'))await prefillNonFait(P);
+  let AP=null;try{AP=JSON.parse(sessionStorage.getItem('rfi_apres')||'null');sessionStorage.removeItem('rfi_apres')}catch(e){}
+  if(AP){history.replaceState(null,'','/');$('out').innerHTML=AP.h;
+    if(AP.sys===$('sys').value&&[...$('tpl').options].some(o=>o.value===AP.tpl)){$('tpl').value=AP.tpl;await loadTemplate()}
+    $('out').scrollIntoView({block:'center'})}
+  else if(P.get('row')||P.get('short'))await prefillNonFait(P);
   api('/api/non_faits').then(l=>$('nfCount').textContent=l.length?'('+l.length+')':'').catch(()=>{});
   api('/api/declarations/nombre').then(j=>$('dcCount').textContent=j.nouvelles?'('+j.nouvelles+')':'').catch(()=>{});
+  suiviBan();setInterval(suiviBan,120000);
   if(location.hash==='#controle'){history.replaceState(null,'','/');runCheck()}
 }
+// Réceptions de structures pas encore écrites dans le suivi Celik_Takip (fichier ouvert dans Excel…)
+let SVA_V=false;
+async function suiviBan(){let j;try{j=await api('/api/structures/attente')}catch(e){return}
+  const b=$('suiviBan');b.hidden=!j.n;if(!j.n)return;
+  const fr=d=>d.split('-').reverse().join('/');
+  b.innerHTML=`<b>⚠ ${j.n} réception(s) de structures pas encore dans le suivi Celik_Takip</b> — le fichier était ouvert dans Excel. `
+   +`Fermez-le : elles seront ajoutées automatiquement (essai toutes les 2 minutes). `
+   +`<button class="sec" onclick="suiviEssai(this)">Réessayer maintenant</button> <a href="#" onclick="SVA_V=!SVA_V;suiviBan();return false">${SVA_V?'masquer':'voir la liste'}</a>`
+   +(SVA_V?'<table style="margin-top:8px;background:#fff;color:#222">'+j.attente.map(x=>`<tr><td style="white-space:nowrap"><b>RFI ${esc(x.rfi)}</b></td><td style="white-space:nowrap">${fr(x.date)}</td><td>${esc(x.fournisseur||'')}</td><td class="small">${x.lignes.map(l=>esc(l[0])+' : '+l[1]).join(' · ')}</td>`
+     +`<td class="small" style="color:#8a1c12">${esc(x.erreur||'')}</td>${window.ME_ADMIN?`<td><button class="sec" title="Ne plus l'ajouter (RFI annulé)" onclick="suiviRetirer('${esc(x.rfi)}')">retirer</button></td>`:''}</tr>`).join('')+'</table>':'')}
+async function suiviEssai(btn){btn.disabled=true;btn.textContent='Écriture…';
+  try{const r=await post('/api/structures/attente',{action:'essayer'});
+    alert(r.ecrites?`${r.ecrites} réception(s) ajoutée(s) au suivi.`+(r.restantes?` ${r.restantes} encore en attente.`:''):'Rien n\'a pu être écrit : '+(r.message||'fichier de suivi ouvert'))}
+  catch(e){alert(e.message)}suiviBan()}
+async function suiviRetirer(rfi){if(!confirm(`Retirer le RFI ${rfi} de l'attente ? Il ne sera pas ajouté au suivi.`))return;
+  try{await post('/api/structures/attente',{action:'retirer',rfi})}catch(e){alert(e.message)}suiviBan()}
 // Ouvert depuis la page « RFI non faits » : reprend n°, date, objet ; la ligne existe déjà au registre.
 let NF=null,DECL=null;
 async function prefillNonFait(P){
@@ -1411,7 +1475,10 @@ async function generate(overwrite=false,auto=false){
     else if(!b.add_register)h+=`<div class="msg warn">Registre non modifié (case décochée).</div>`;
     $('out').innerHTML=h;
     if(r.open_url)window.open(r.open_url,'_blank');
-    if(MAT.kind)Object.assign(MAT,{kind:null,bon:'',bonManual:false,pv:[],ft:[],bl:[],bonInfo:null,suivi:null,suiviOpen:false,sQ:{},sFill:null,sFourn:'',sDate:'',sKg:''});  // pièces du RFI suivant à choisir à nouveau
+    if(!h.includes('markNonFait')){  // page rechargée pour le RFI suivant ; le résultat reste affiché
+      try{sessionStorage.setItem('rfi_apres',JSON.stringify({h,sys:$('sys').value,tpl:r.path}))}catch(e){}
+      location.replace(location.pathname+'?sys='+encodeURIComponent($('sys').value));return}
+    if(MAT.kind)Object.assign(MAT,{kind:null,bon:'',bonManual:false,pv:[],ft:[],bl:[],bonInfo:null,suivi:null,suiviOpen:false,sQ:{},sFill:null,sFourn:'',pvAll:false,sDate:'',sKg:''});  // pièces du RFI suivant à choisir à nouveau
     PJ_CHOIX={};  // le RFI suivant repart des pièces proposées
     const keep=$('tpl').value;await loadSystem();
     if([...$('tpl').options].some(o=>o.value===r.path))$('tpl').value=r.path; else $('tpl').value=keep;
@@ -1474,7 +1541,7 @@ async function loadFiches(seq){
   if(seq!==fSeq)return;
   try{const m=await api('/api/materiel?'+new URLSearchParams({code:$('code').value,disc:$('disc').value,short:$('short').value,num:$('num').value}));
     if(seq!==fSeq)return;
-    if(m.kind){const was=MAT.kind;Object.assign(MAT,{kind:m.kind,bons:m.bons,lib:m.ft});
+    if(m.kind){const was=MAT.kind;Object.assign(MAT,{kind:m.kind,bons:m.bons,lib:m.ft,pvLib:m.pvs||[],fourn:m.fournisseurs||[]});
       try{MAT.auto=await post('/api/materiel/bon_apercu',{kind:m.kind,short:$('short').value,desc:$('desc_long').value})}catch(e){MAT.auto=null}
       if(seq!==fSeq)return;
       const star=(m.bons.find(x=>x.rfi)||{}).path||'',canAuto=!!(MAT.auto&&MAT.auto.rows.length);
@@ -1491,13 +1558,27 @@ async function loadFiches(seq){
   $('pjBox').innerHTML=h;pjOk=true;
 }
 // ---------- Réception matériel : bon de réception, PV / fiches techniques, bons de livraison
-const MAT={kind:null,bon:'',bons:[],lib:[],pv:[],ft:[],bl:[]};
+const MAT={kind:null,bon:'',bons:[],lib:[],pvLib:[],fourn:[],pvAll:false,pv:[],ft:[],bl:[]};
+const sansAcc=s=>(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+// fournisseur choisi (case « Fournisseur »), sinon lu dans l'objet du RFI
+function pvFourn(){const t=sansAcc((MAT.sFourn||'').trim()||$('short').value);for(const f of MAT.fourn)if(new RegExp(f.re).test(t))return f.nom;return ''}
+function pvHtml(){
+  const F=pvFourn(),only=F&&!MAT.pvAll,L=MAT.pvLib.filter(o=>!MAT.pv.includes(o.path)&&(!only||o.fournisseur===F));
+  const n=MAT.pvLib.filter(o=>o.fournisseur===F).length;
+  const opt=L.map(o=>`<option value="${esc(o.path)}">${o.score?'★ ':''}${esc(o.name)}${only?'':' · '+esc(o.fournisseur||'fournisseur ?')} · ${esc(o.rfi||o.origine)} · ${new Date(o.mtime*1000).toLocaleDateString('fr-FR')}</option>`).join('');
+  const info=F?(only?`Fournisseur <b>${esc(F)}</b> : ${n} PV · <a style="cursor:pointer;color:var(--acc)" onclick="MAT.pvAll=true;renderPv()">voir tous les PV</a>`
+    :`Tous les fournisseurs · <a style="cursor:pointer;color:var(--acc)" onclick="MAT.pvAll=false;renderPv()">seulement ${esc(F)}</a>`):'Aucun fournisseur choisi : tous les PV sont proposés.';
+  return `<div class="small">${info}</div><select style="max-width:100%;margin:4px 0" onchange="if(this.value){MAT.pv.push(this.value);renderMat()}"><option value="">— choisir un ancien PV (${L.length}) —</option>${opt}</select>`;
+}
+function renderPv(){const b=$('pvBox');if(b)b.innerHTML=pvHtml()}
 const bn=p=>p.split(/[\\/]/).pop();
 function renderMat(){
   const S=MAT.kind==='structure',J=x=>esc(JSON.stringify(x)),A=MAT.bonInfo?{...MAT.bonInfo,no:(MAT.auto||{}).no||'?'}:MAT.auto;
-  const list=k=>MAT[k].filter(p=>k!=='ft'||!MAT.lib.some(l=>l.path===p)).map(p=>`<div class="small" style="color:var(--ink)">📎 ${esc(bn(p))} <a style="color:var(--err);cursor:pointer" onclick='matDel(${J(k)},${J(p)})'>retirer</a></div>`).join('');
+  const list=k=>MAT[k].filter(p=>k!=='ft'||!MAT.lib.some(l=>l.path===p)).map(p=>`<div class="small" style="color:var(--ink)">📎 ${esc(bn(p))} ${/\.xlsx$/i.test(p)?'':`<a style="color:var(--acc);cursor:pointer;margin-right:8px" href="/materiel/voir?path=${encodeURIComponent(p)}" target="_blank">ouvrir</a>`}<a style="color:var(--err);cursor:pointer" onclick='matDel(${J(k)},${J(p)})'>retirer</a></div>`).join('');
   const up=(k,acc,multi)=>`<input type="file" style="width:auto;font-size:12px" accept="${acc}" ${multi?'multiple':''} onchange="matUp(this,'${k}')">`;
-  const pv=`<div style="margin-top:8px"><b>2. PV de réception</b>${S?'':' <span class="small">(si besoin)</span>'}${list('pv')}${up('pv','.pdf,.jpg,.jpeg,.png',1)}</div>`;
+  const pv=`<div style="margin-top:8px"><b>2. PV de réception</b>${S?'':' <span class="small">(si besoin)</span>'}${list('pv')}
+    <div id="pvBox">${pvHtml()}</div>
+    <div class="small">ou importer : ${up('pv','.pdf,.jpg,.jpeg,.png',1)} <label class="small" style="display:inline"><input type="checkbox" id="pvKeep" style="width:auto" checked> garder dans la bibliothèque</label></div></div>`;
   const ft=`<div style="margin-top:8px"><b>2. Fiche(s) technique(s)</b>${S?' <span class="small">(si besoin)</span>':''}
     <div style="max-height:130px;overflow:auto">${MAT.lib.map(l=>`<label class="small" style="display:block;color:var(--ink)"><input type="checkbox" style="width:auto" ${MAT.ft.includes(l.path)?'checked':''} onchange='matFt(${J(l.path)},this.checked)'> ${esc(l.name)}</label>`).join('')||'<span class="small">Bibliothèque vide.</span>'}</div>
     ${list('ft')}${up('ft','.pdf,.jpg,.jpeg,.png',1)} <label class="small" style="display:inline"><input type="checkbox" id="ftKeep" style="width:auto" checked> garder dans la bibliothèque</label></div>`;
@@ -1521,7 +1602,7 @@ async function renderStruct(){
   const P=MAT.sPro.profils,f0=n=>Number(n||0).toLocaleString('fr-FR');
   box.innerHTML=`<details open style="margin-top:8px"><summary style="cursor:pointer"><b>0. Pièces reçues (structure porteuse)</b> <span class="small">quantités → objet, description, bon de réception avec poids, tableau de suivi</span></summary>
    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0" class="small">
-    Fournisseur <input id="sFourn" list="sFournL" style="width:140px" value="${esc(MAT.sFourn||'')}" oninput="MAT.sFourn=this.value"><datalist id="sFournL"><option>Nedjma</option><option>Comath</option><option>Metg</option></datalist>
+    Fournisseur <input id="sFourn" list="sFournL" style="width:140px" value="${esc(MAT.sFourn||'')}" oninput="MAT.sFourn=this.value;MAT.pvAll=false;renderPv()"><datalist id="sFournL">${(MAT.fourn.length?MAT.fourn.map(f=>f.nom):['Nedjma','Comath','Metgav']).map(n=>`<option>${esc(n)}</option>`).join('')}</datalist>
     Date de livraison <input type="date" id="sDate" style="width:auto" value="${esc(MAT.sDate||$('date').value||'')}" onchange="MAT.sDate=this.value"></div>
    <div style="max-height:330px;overflow:auto;border:1px solid var(--line);border-radius:6px;background:#fff"><table style="width:100%;border-collapse:collapse;font-size:12px">
     <tr style="position:sticky;top:0;background:#f6f8fb"><th style="padding:3px 6px;text-align:left">Profil</th><th style="padding:3px 6px;text-align:left">Pièce</th><th style="padding:3px 6px;text-align:right">Long.</th><th style="padding:3px 6px;text-align:right">kg/pièce</th><th style="padding:3px 6px;text-align:right">Quantité</th><th style="padding:3px 6px;text-align:right">Poids (kg)</th><th style="padding:3px 6px;text-align:right" title="Reçu / projet (fichier de suivi)">Reçu / projet</th></tr>
@@ -1596,11 +1677,12 @@ async function suiviFill(){
   }catch(e){alert(e.message)}
 }
 async function matUp(inp,k){
-  for(const f of inp.files){const fd=new FormData();fd.append('file',f);fd.append('kind',k);if(k==='ft'&&$('ftKeep')&&$('ftKeep').checked)fd.append('keep','1');
+  for(const f of inp.files){const fd=new FormData();fd.append('file',f);fd.append('kind',k);if((k==='ft'&&$('ftKeep')&&$('ftKeep').checked)||(k==='pv'&&$('pvKeep')&&$('pvKeep').checked))fd.append('keep','1');if(k==='pv')fd.append('fournisseur',pvFourn());
     try{const r=await api('/api/materiel/upload',{method:'POST',body:fd});
       if(k==='bon'){MAT.bons.unshift({path:r.path,name:r.name,dossier:'importé',mtime:Date.now()/1000,bon:'',rfi:true});MAT.bon=r.path}
       else if(!MAT[k].includes(r.path))MAT[k].push(r.path);
       if(k==='ft'&&r.path.includes('fiches_techniques')&&!MAT.lib.some(l=>l.path===r.path))MAT.lib.unshift({path:r.path,name:r.name});
+      if(k==='pv'&&r.path.includes('pv_reception')&&!MAT.pvLib.some(l=>l.path===r.path))MAT.pvLib.unshift({path:r.path,name:r.name,origine:'bibliothèque',rfi:'',mtime:Date.now()/1000,score:0,fournisseur:pvFourn()});
     }catch(e){alert(f.name+' : '+e.message)}}
   renderMat();
 }
@@ -1646,6 +1728,7 @@ if __name__ == "__main__":
     port_net = declarations.INTERNET_PORT
     print(f"  App chantier (téléphones) : entrée Internet sur ce PC, port {port_net} (à relier au tunnel)")
     print("  (laisser cette fenêtre ouverte ; la fermer arrête le générateur pour tout le monde)\n")
+    os.environ["RFI_PORT"] = str(port)  # lien des notifications Windows
     threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
     try:
         from waitress import serve

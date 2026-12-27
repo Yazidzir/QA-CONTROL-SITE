@@ -14,11 +14,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 import suivi
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 BACKUP_DIR = os.path.join(APP_DIR, "sauvegardes_suivi")
+# réceptions pas encore écrites dans le suivi (fichier ouvert dans Excel…) : refaites automatiquement
+ATTENTE = os.path.join(APP_DIR, "suivi_structures_en_attente.json")
+INTERVALLE = 120  # secondes entre deux essais automatiques
+_verrou = threading.RLock()
 REF_BON = "VP-25-030-{}-R20"            # référence sur le bon de réception
 REF_AMBAR = "GALVANİZ ÇELİK VP-25-030-{}-R20"  # colonne « Désignation Ambar » du suivi
 REF_TYPE = "VP 25 030 {} B RO "          # colonne « Type / Bon de livraison » du suivi
@@ -105,6 +110,15 @@ def _fmt(x, dec=0):
     return s.replace(".", ",") if dec else s
 
 
+def liste_pieces(items):
+    """Lignes « -  P4-02 : 560 pièces ». La case Description du RFI n'a de place que pour ~5 lignes sous le titre :
+    au-delà de 4 profils, ils sont mis 3 par ligne pour que la ligne « Total … poids total » reste visible."""
+    el = [f"-  {c} : {q} pièces" for c, q in items]
+    if len(el) <= 4:
+        return "\n".join(el)
+    return "\n".join("     ".join(el[i:i + 3]) for i in range(0, len(el), 3))
+
+
 def remplir(cfg, lignes, fournisseur="", poids_total=None):
     """lignes : [[code, quantité]] → objet, description, bon de réception (avec poids).
     poids_total (kg) : saisi à la main, il remplace le total calculé."""
@@ -130,7 +144,7 @@ def remplir(cfg, lignes, fournisseur="", poids_total=None):
         raise ValueError("Poids total invalide")
     if manuel > 0:
         total_kg = round(manuel, 1)
-    desc = short + "\n" + "\n".join(f"-  {c} : {tot[c]} pièces" for c in codes)  # poids : total seulement
+    desc = short + "\n" + liste_pieces([(c, tot[c]) for c in codes])  # poids : total seulement
     desc += f"\nTotal : {sum(tot.values())} pièces, poids total {_fmt(total_kg, 0 if float(total_kg).is_integer() else 1)} kg ({_fmt(total_kg / 1000, 3)} t)"
     rows = [[REF_BON.format(c), tot[c]] for c in codes]  # bon de réception : quantités seulement, pas de poids
     bon = {"fourniture": "Support de montage pour paneaux solaire photovoltaique", "unite": "U", "rows": rows}
@@ -191,14 +205,133 @@ try {
 
 
 def _locked(path):
-    lock = os.path.join(os.path.dirname(path), "~$" + os.path.basename(path))
-    if os.path.exists(lock):
-        return True
+    """Vrai si le fichier est ouvert par un autre programme (Excel…). On demande un accès exclusif à Windows :
+    il est refusé tant que quelqu'un a le fichier ouvert. Un « ~$… » resté après un plantage d'Excel ne bloque plus."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        h = k32.CreateFileW(path, 0x80000000 | 0x40000000, 0, None, 3, 0x80, None)
+        if h in (None, wintypes.HANDLE(-1).value):
+            return True
+        k32.CloseHandle(h)
+        return False
     try:
         os.close(os.open(path, os.O_RDWR))
         return False
     except PermissionError:
         return True
+
+
+# ---------------------------------------------------------------- file d'attente
+def _lire_attente():
+    try:
+        with open(ATTENTE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+def _ecrire_attente(lst):
+    tmp = ATTENTE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(lst, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, ATTENTE)
+
+
+def mettre_en_attente(rfi, date, lignes, fournisseur="", erreur=""):
+    """Garde la réception pour l'écrire plus tard ; un RFI refait remplace son ancienne attente."""
+    if isinstance(date, dt.datetime):
+        date = date.date()
+    with _verrou:
+        lst = [x for x in _lire_attente() if x["rfi"] != rfi]
+        lst.append({"rfi": rfi, "date": date.isoformat() if hasattr(date, "isoformat") else str(date),
+                    "lignes": [[str(c).strip().upper(), int(q)] for c, q in lignes if int(q or 0) > 0],
+                    "fournisseur": fournisseur or "", "depuis": dt.datetime.now().isoformat(timespec="seconds"),
+                    "erreur": str(erreur)[:300]})
+        lst.sort(key=lambda x: (x["date"], x["rfi"]))
+        _ecrire_attente(lst)
+
+
+def en_attente():
+    return _lire_attente()
+
+
+def retirer_attente(rfi):
+    with _verrou:
+        lst = _lire_attente()
+        reste = [x for x in lst if x["rfi"] != rfi]
+        _ecrire_attente(reste)
+        return len(lst) - len(reste)
+
+
+def ecrire_ou_attendre(cfg, rfi, date, lignes, fournisseur=""):
+    """Écrit tout de suite si possible ; sinon la réception est gardée et sera écrite dès que le fichier est fermé.
+    Retourne (ok, message)."""
+    with _verrou:
+        try:
+            msg = ecrire(cfg, rfi, date, lignes, fournisseur)
+            retirer_attente(rfi)
+            return True, msg
+        except Exception as e:
+            mettre_en_attente(rfi, date, lignes, fournisseur, e)
+            try:
+                import notification
+                notification.envoyer(f"RFI {rfi} : réception pas encore dans le suivi Celik_Takip",
+                                     [str(e)[:150], "Elle sera ajoutée automatiquement dès que le fichier sera fermé."],
+                                     notification.lien("/"), tag="suivi-attente", type_="suivi", bouton="Ouvrir le générateur")
+            except Exception:
+                pass
+            return False, (f"{e} — la réception est gardée en attente : elle sera ajoutée automatiquement "
+                           "au suivi dès que le fichier sera fermé.")
+
+
+def traiter_attente(cfg):
+    """Écrit les réceptions en attente (plus anciennes d'abord). Retourne (écrites, restantes, message)."""
+    with _verrou:
+        lst = _lire_attente()
+        if not lst:
+            return 0, 0, ""
+        path = suivi.find_file(cfg, "structure")
+        if not path or _locked(path):
+            return 0, len(lst), "fichier de suivi ouvert dans Excel" if path else "fichier de suivi introuvable"
+        faites, msg = 0, ""
+        for x in lst:
+            try:
+                ecrire(cfg, x["rfi"], dt.date.fromisoformat(x["date"]), x["lignes"], x.get("fournisseur", ""))
+                retirer_attente(x["rfi"])
+                faites += 1
+            except Exception as e:
+                msg = str(e)
+                reste = _lire_attente()
+                for y in reste:
+                    if y["rfi"] == x["rfi"]:
+                        y["erreur"] = msg[:300]
+                _ecrire_attente(reste)
+                break
+        return faites, len(_lire_attente()), msg
+
+
+def _boucle(load_config):
+    import time
+    while True:
+        time.sleep(INTERVALLE)
+        try:
+            if _lire_attente():
+                n, reste, _ = traiter_attente(load_config())
+                if n:
+                    import auth
+                    import notification
+                    auth.log_action("suivi structures : réceptions en attente écrites", f"{n} RFI ({reste} encore en attente)",
+                                    user="automatique")
+                    notification.envoyer(f"Suivi Celik_Takip mis à jour : {n} réception(s) ajoutée(s)",
+                                         [f"{reste} encore en attente" if reste else "Plus aucune réception en attente."],
+                                         notification.lien("/"), tag="suivi-ok", type_="suivi", bouton="Ouvrir le générateur")
+        except Exception:
+            pass
 
 
 def ecrire(cfg, rfi, date, lignes, fournisseur=""):
@@ -247,6 +380,28 @@ def register(app, load_config):
     def api_struct_profils():
         path, pro = profils(load_config())
         return jsonify({"fichier": path, "nom": os.path.basename(path) if path else None, "profils": pro})
+
+    @app.route("/api/structures/attente", methods=["GET", "POST"])
+    def api_struct_attente():
+        """GET : réceptions pas encore dans le suivi. POST {action: essayer | retirer, rfi}."""
+        import auth
+        if request.method == "POST":
+            d = request.get_json(silent=True) or {}
+            if d.get("action") == "retirer":
+                if not auth.is_admin():
+                    return jsonify({"error": "Réservé à l'administrateur"}), 403
+                n = retirer_attente(str(d.get("rfi") or ""))
+                auth.log_action("suivi structures : réception retirée de l'attente", str(d.get("rfi")))
+                return jsonify({"ok": True, "n": n})
+            n, reste, msg = traiter_attente(load_config())
+            if n:
+                auth.log_action("suivi structures : réceptions en attente écrites", f"{n} RFI ({reste} encore en attente)")
+            return jsonify({"ok": True, "ecrites": n, "restantes": reste, "message": msg})
+        lst = en_attente()
+        return jsonify({"attente": lst, "n": len(lst)})
+
+    if not app.config.get("TESTING") and not os.environ.get("RFI_SANS_BOUCLE"):
+        threading.Thread(target=_boucle, args=(load_config,), daemon=True, name="suivi-attente").start()
 
     @app.route("/api/structures/remplir", methods=["POST"])
     def api_struct_remplir():

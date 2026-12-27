@@ -53,7 +53,7 @@ ELEMENTS = [  # (regex sur texte normalisé, nom affiché)
 MASSIFS_800 = [  # (regex sur texte normalisé, clé, nom affiché) – le premier qui correspond gagne
     (r"\bmpc\b|portiques?.*couplage", "massif_portique_couplage", "massifs portiques couplage (MPC)"),
     (r"portiques?.*transfo", "massif_portique_transfo", "massifs portiques transfo"),
-    (r"\bmpjdb\b|portiques?.*(ligne|jdb|jeux? de barre)", "massif_portique_ligne_jdb", "massifs portiques ligne et JDB (MPJDB)"),
+    (r"\bmpjdb\b|\bmpl\s*\d*\b|portiques?.*(ligne|jdb|jeux? de barre)", "massif_portique_ligne_jdb", "massifs portiques ligne et JDB (MPJDB)"),
     (r"\bdisj\w*\W+mono", "massif_disj_mono", "massifs disjoncteur monotripolaire"),
     (r"\bdisj", "massif_disj_tri", "massifs disjoncteur tripolaire"),
     (r"\bsect?\b.*(ligne|linge|malt)|\bsectionneurs?\b.*(ligne|linge|malt)", "massif_sect_ligne", "massifs sectionneur ligne + MALT"),
@@ -97,6 +97,8 @@ def work_type(code, text):
         k = massif_800(t)
         if k:
             return k, MASSIF_LABELS[k]
+    if code == "280" and "massif" in t and "radier" not in t and re.search(r"coffrage|ferr?aill", t):
+        return "coffrage:massifs", "Coffrage et ferraillage – massifs M1"
     if re.search(r"montage et levage|levage des", t):
         return "levage", "Montage et levage"
     if re.search(r"\bcables?\b|isolateur|redresseur|accessoires|materiel", t):

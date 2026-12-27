@@ -378,6 +378,8 @@ select{padding:8px 10px;border:1px solid var(--line);border-radius:7px;font:inhe
   <div id="appInfo" style="color:var(--mut);font-size:13px"></div>
   <label>Ce qui change (affiché sur le téléphone des ingénieurs)</label>
   <textarea id="appNotes" rows="3" style="width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:7px;font:inherit" placeholder="ex. Nouveau : scan des panneaux. Correction de l'envoi des photos."></textarea>
+  <div style="margin:8px 0"><label for="appType" style="font-size:13px;color:var(--mut)">Type de mise à jour</label>
+   <select id="appType" style="display:block;margin-top:4px;padding:7px 9px;border:1px solid var(--line);border-radius:7px;font:inherit"></select></div>
   <label class="dr"><input type="checkbox" id="appOblig"> Mise à jour obligatoire (l'app reste bloquée tant que l'ingénieur n'a pas mis à jour ; les envois en attente sont conservés)</label>
   <div style="margin-top:10px"><button onclick="publier()">Publier la mise à jour</button></div><div id="appMsg"></div>
   <h3 style="font-size:14px;margin:18px 0 6px">Téléphones connectés</h3><table id="appTel"></table>
@@ -434,14 +436,15 @@ const tel=ua=>{ua=ua||'';const os=/iPhone|iPad/.test(ua)?'iPhone':/Android/.test
 const fdt=s=>s?new Date(s).toLocaleString('fr-FR',{dateStyle:'short',timeStyle:'short'}):'';
 function renderApp(j){
   const ok=j.telephones.filter(t=>t.version===j.version).length;
-  $('appInfo').innerHTML=`Version actuelle : <b>${j.version}</b> · ${ok} / ${j.telephones.length} téléphone(s) à jour`;
+  const sel=$('appType'),cur=sel.value||'fonction';sel.innerHTML=Object.entries(j.types||{}).map(([k,l])=>`<option value="${k}" ${k===cur?'selected':''}>${esc(l)} → ${esc(j.suivants[k])}</option>`).join('');
+  $('appInfo').innerHTML=`Version actuelle : <b>${esc(j.nom||j.version)}</b> · ${ok} / ${j.telephones.length} téléphone(s) à jour`;
   $('appTel').innerHTML='<tr><th>Ingénieur</th><th>Téléphone</th><th>Version</th><th>Dernière activité</th></tr>'+j.telephones.map(t=>
-    `<tr><td>${esc(t.nom)}</td><td>${esc(tel(t.appareil))}</td><td>${t.version===j.version?'<span class="ok" style="margin:0">✔ '+t.version+'</span>':(t.version?'<span class="err" style="margin:0">'+t.version+' (ancienne)</span>':'<span style="color:var(--mut)">inconnue</span>')}</td><td>${esc((t.vu||'').split('-').reverse().join('/'))}</td></tr>`).join('');
-  $('appHist').innerHTML=j.historique.map(h=>`<div style="padding:6px 0;border-bottom:1px solid var(--line)"><b>Version ${h.version}</b> · ${fdt(h.date)} · ${esc(h.par)}${h.obligatoire?' · <b style="color:var(--err)">obligatoire</b>':''}<div style="white-space:pre-line">${esc(h.notes)}</div></div>`).join('')||'<span style="color:var(--mut)">Aucune mise à jour publiée.</span>'}
+    `<tr><td>${esc(t.nom)}</td><td>${esc(tel(t.appareil))}</td><td>${t.version===j.version?'<span class="ok" style="margin:0">✔ '+esc(t.version_nom||t.version)+'</span>':(t.version?'<span class="err" style="margin:0">'+esc(t.version_nom||t.version)+' (ancienne)</span>':'<span style="color:var(--mut)">inconnue</span>')}</td><td>${esc((t.vu||'').split('-').reverse().join('/'))}</td></tr>`).join('');
+  $('appHist').innerHTML=j.historique.map(h=>`<div style="padding:6px 0;border-bottom:1px solid var(--line)"><b>Version ${esc(h.nom||h.version)}</b> · ${fdt(h.date)} · ${esc(h.par)}${h.obligatoire?' · <b style="color:var(--err)">obligatoire</b>':''}<div style="white-space:pre-line">${esc(h.notes)}</div></div>`).join('')||'<span style="color:var(--mut)">Aucune mise à jour publiée.</span>'}
 async function publier(){const n=$('appNotes').value.trim();
   if(!n){$('appMsg').innerHTML='<div class="err">Écrivez ce qui change.</div>';return}
   if(!confirm('Publier la mise à jour ? Tous les téléphones des ingénieurs la verront à la prochaine ouverture de l\'app (ou dans les 5 minutes).'))return;
-  try{renderApp(await send('/api/admin/app-chantier','POST',{notes:n,obligatoire:$('appOblig').checked}));$('appNotes').value='';$('appOblig').checked=false;
+  try{renderApp(await send('/api/admin/app-chantier','POST',{notes:n,obligatoire:$('appOblig').checked,type:$('appType').value}));$('appNotes').value='';$('appOblig').checked=false;
     $('appMsg').innerHTML='<div class="ok">Mise à jour publiée.</div>'}catch(e){$('appMsg').innerHTML=`<div class="err">${esc(e.message)}</div>`}}
 api('/api/admin/app-chantier').then(renderApp).catch(e=>$('appInfo').textContent=e.message);
 setInterval(()=>api('/api/admin/app-chantier').then(renderApp).catch(()=>{}),60000);

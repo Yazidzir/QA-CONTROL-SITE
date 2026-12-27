@@ -20,6 +20,7 @@ import threading
 from flask import Response, jsonify, request, send_file
 
 import auth
+import notification
 import modeles
 import reseau
 
@@ -81,10 +82,40 @@ def save_version(v):
     os.replace(tmp, VERSION_FILE)
 
 
+# Nom affiché des versions : MAJEUR.FONCTION.CORRECTIF ; la 1re version est 0.1.1.
+# Le premier chiffre ne change que pour une mise à jour majeure. Le numéro entier « version » reste la référence interne.
+PREMIER_NOM = "0.1.1"
+TYPES_MAJ = {"correctif": "Correction (dernier chiffre)", "fonction": "Nouvelle fonction (chiffre du milieu)",
+             "majeure": "Mise à jour majeure (premier chiffre)"}
+
+
+def nom_version(n, v=None):
+    """Nom affiché d'une version (entier) : celui enregistré à la publication."""
+    if not n:
+        return ""
+    v = v or load_version()
+    for h in v["historique"]:
+        if h.get("version") == n and h.get("nom"):
+            return h["nom"]
+    return PREMIER_NOM if n == 1 else str(n)
+
+
+def nom_suivant(nom, type_maj):
+    try:
+        a, b, c = (int(x) for x in nom.split("."))
+    except ValueError:
+        a, b, c = 0, 1, 1
+    if type_maj == "majeure":
+        return f"{a + 1}.0.0"
+    if type_maj == "correctif":
+        return f"{a}.{b}.{c + 1}"
+    return f"{a}.{b + 1}.0"
+
+
 def current_release():
     v = load_version()
     last = v["historique"][-1] if v["historique"] else {}
-    return {"version": v["version"], "notes": last.get("notes", ""), "date": last.get("date", ""),
+    return {"version": v["version"], "nom": nom_version(v["version"], v), "notes": last.get("notes", ""), "date": last.get("date", ""),
             "obligatoire": bool(last.get("obligatoire"))}
 
 
@@ -158,6 +189,21 @@ def all_decl():
     return out
 
 
+def date_du_jour(fait_le):
+    """Date d'une déclaration du chantier = le jour où l'ingénieur l'a faite (heure du téléphone, envoyée même
+    hors réseau). Si l'heure du téléphone est absente ou incohérente (future, ou plus de 3 jours avant la
+    réception), on prend le jour de réception au bureau."""
+    auj = dt.date.today()
+    try:
+        t = dt.datetime.fromisoformat(str(fait_le).replace("Z", "+00:00"))
+        j = (t.astimezone() if t.tzinfo else t).date()
+        if auj - dt.timedelta(days=3) <= j <= auj:
+            return j.isoformat()
+    except ValueError:
+        pass
+    return auj.isoformat()
+
+
 def mark_rfi(did, rfi_name, user):
     """Appelé par le générateur quand le RFI d'une déclaration est créé."""
     if not did or not ID_RE.match(did):
@@ -175,6 +221,94 @@ def public(d, office=False):
             "remarque", "gps", "fait_le", "recu", "statut", "rfi", "motif", "traite_le", "photos", "auteur_nom", "modifie_le", "modifie_par",
             "modifie_source"]
     return {k: d.get(k) for k in keys + (["auteur", "modifs", "traite_par"] if office else [])}
+
+
+def _cle(d):
+    t = lambda k: " ".join(str(d.get(k) or "").split()).lower()
+    return tuple(t(k) for k in ("ouvrage", "type", "objet", "localisation", "remarque"))
+
+
+def doublon(user, d, minutes=30):
+    """Déclaration identique (même ingénieur, même texte) faite peu avant et pas encore traitée → elle-même."""
+    try:
+        t = dt.datetime.fromisoformat(str(d.get("fait_le") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    k = _cle(d)
+    for o in all_decl():
+        if o.get("auteur") != user or o.get("statut") != "recue" or _cle(o) != k:
+            continue
+        try:
+            t0 = dt.datetime.fromisoformat(str(o.get("fait_le") or "").replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if abs((t - t0).total_seconds()) <= minutes * 60:
+            return o
+    return None
+
+
+def notifier(rec):
+    """Notification Windows sur le PC du bureau : nouvelle déclaration d'un ingénieur."""
+    try:
+        j = rec.get("date_souhaitee") or ""
+        j = dt.date.fromisoformat(j).strftime("%d/%m/%Y") if re.fullmatch(r"\d{4}-\d\d-\d\d", j) else j
+        quoi = " – ".join(x for x in (rec.get("type_nom") or rec.get("type"), rec.get("ouvrage_nom") or rec.get("ouvrage")) if x)
+        lien = f"http://127.0.0.1:{os.environ.get('RFI_PORT') or 5000}/declarations"
+        n = count_new()
+        qui = rec.get('auteur_nom') or rec.get('auteur')
+        notification.grouper("decl-" + str(rec.get("auteur")), f"Nouvelle déclaration de {qui}",
+                             [" ".join(str(rec.get("objet") or "").split())[:150] or quoi,
+                              " · ".join(x for x in (rec.get("localisation"), "pour le " + j if j else "",
+                                                     f"{n} déclaration(s) en attente" if n > 1 else "") if x)],
+                             lien, "{n} nouvelles déclarations de " + str(qui), type_="declaration",
+                             bouton="Ouvrir les déclarations")
+    except Exception:
+        pass
+
+
+RAPPEL_24H = os.path.join(DIR, "_rappel_24h.json")
+
+
+def rappel_24h():
+    """Notification une seule fois pour chaque déclaration encore « à valider » plus de 24 h après sa réception."""
+    try:
+        with open(RAPPEL_24H, encoding="utf-8") as f:
+            deja = set(json.load(f))
+    except (OSError, ValueError):
+        deja = set()
+    limite = dt.datetime.now() - dt.timedelta(hours=24)
+    att = [d for d in all_decl() if d.get("statut") == "recue"]
+    vieilles = [d for d in att if d.get("recu") and dt.datetime.fromisoformat(d["recu"]) <= limite]
+    nouv = [d for d in vieilles if d["id"] not in deja]
+    if nouv:
+        nouv.sort(key=lambda d: d["recu"])
+        d0 = nouv[0]
+        txt = " ".join(str(d0.get("objet") or "").split())[:120]
+        titre = (f"Déclaration en attente depuis plus de 24 h" if len(nouv) == 1
+                 else f"{len(nouv)} déclarations en attente depuis plus de 24 h")
+        notification.envoyer(titre, [f"{d0.get('auteur_nom', '')} : {txt}",
+                                     f"reçue le {dt.datetime.fromisoformat(d0['recu']):%d/%m/%Y à %H:%M} · "
+                                     f"{len(att)} déclaration(s) à valider au total"],
+                             notification.lien("/declarations"), tag="decl-24h", type_="declaration_24h",
+                             bouton="Ouvrir les déclarations")
+    garder = {d["id"] for d in att} & (deja | {d["id"] for d in vieilles})
+    if garder != deja:
+        tmp = RAPPEL_24H + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(sorted(garder), f)
+        os.replace(tmp, RAPPEL_24H)
+    return len(nouv)
+
+
+def _boucle_rappel():
+    import time
+    time.sleep(60)
+    while True:
+        try:
+            rappel_24h()
+        except Exception:
+            pass
+        time.sleep(1800)
 
 
 def count_new():
@@ -206,6 +340,7 @@ def register(app, load_config, scan_rfi_files, systems_summary):
     auth.ENDPOINT_DROITS.update({"decl_page": {"traiter_declarations"}, "api_decls": {"traiter_declarations"},
                                  "api_decl_update": {"traiter_declarations"},
                                  "api_decl_edit": {"traiter_declarations"},
+                                 "api_decl_suppr": {"admin"},
                                  "api_decl_listes": {"traiter_declarations"},
                                  "api_decl_count": {"traiter_declarations", "generateur"}})
 
@@ -219,9 +354,13 @@ def register(app, load_config, scan_rfi_files, systems_summary):
     app.before_request_funcs.setdefault(None, []).insert(0, internet_gate)
 
     # ---------------- app mobile
+    if not app.config.get("TESTING") and not os.environ.get("RFI_SANS_BOUCLE"):
+        threading.Thread(target=_boucle_rappel, daemon=True, name="rappel-declarations").start()
+
     @app.route("/m")
     def m_page():
-        r = Response(MOBILE_PAGE.replace("__APP_VERSION__", str(load_version()["version"])), mimetype="text/html")
+        r = Response(MOBILE_PAGE.replace("__APP_VERSION__", str(load_version()["version"]))
+                     .replace("__APP_NOM__", nom_version(load_version()["version"])), mimetype="text/html")
         r.headers["Cache-Control"] = "no-cache"
         return r
 
@@ -272,17 +411,23 @@ def register(app, load_config, scan_rfi_files, systems_summary):
                 return jsonify({"error": "Écrivez ce qui change (les ingénieurs le verront)."}), 400
             with _lock:
                 v = load_version()
+                type_maj = b.get("type") if b.get("type") in TYPES_MAJ else "fonction"
+                nom = nom_suivant(nom_version(v["version"], v), type_maj)
                 v["version"] += 1
-                v["historique"].append({"version": v["version"], "date": dt.datetime.now().isoformat(timespec="seconds"),
+                v["historique"].append({"version": v["version"], "nom": nom, "type": type_maj,
+                                        "date": dt.datetime.now().isoformat(timespec="seconds"),
                                         "par": (auth.current_user() or {}).get("nom", ""), "notes": notes,
                                         "obligatoire": bool(b.get("obligatoire"))})
                 save_version(v)
-            auth.log_action("mise à jour app chantier publiée", f"version {v['version']} : {notes[:80]}")
+            auth.log_action("mise à jour app chantier publiée", f"version {nom_version(v['version'], v)} : {notes[:80]}")
         v = load_version()
         tels = sorted(({"nom": i.get("nom"), "appareil": i.get("appareil", ""), "version": i.get("version"),
+                        "version_nom": nom_version(i.get("version"), v),
                         "vu": i.get("vu"), "cree": i.get("cree")} for i in _load_tokens().values()),
                       key=lambda x: (x["nom"] or "").lower())
-        return jsonify({"version": v["version"], "historique": v["historique"][::-1][:20], "telephones": tels})
+        hist = [{**h, "nom": nom_version(h["version"], v)} for h in v["historique"][::-1][:20]]
+        return jsonify({"version": v["version"], "nom": nom_version(v["version"], v), "historique": hist, "telephones": tels,
+                        "types": TYPES_MAJ, "suivants": {k: nom_suivant(nom_version(v["version"], v), k) for k in TYPES_MAJ}})
 
     @app.route("/api/m/login", methods=["POST"])
     def api_m_login():
@@ -345,6 +490,16 @@ def register(app, load_config, scan_rfi_files, systems_summary):
             old = load(did)
             if old:  # renvoi de la même déclaration (le téléphone n'avait pas reçu la réponse) : pas de doublon
                 return jsonify({"ok": True, "recu": old["recu"], "deja": True})
+            jumelle = doublon(u["user"], d)
+            if jumelle:  # même demande envoyée plusieurs fois (appuis répétés sur « Envoyer ») : une seule est gardée
+                if not jumelle.get("photos") and request.files.getlist("photos"):
+                    os.makedirs(_path(jumelle["id"], "photos"), exist_ok=True)
+                    for i, f in enumerate(request.files.getlist("photos")[:20], 1):
+                        f.save(_path(jumelle["id"], "photos", f"photo{i:02d}.jpg"))
+                        jumelle.setdefault("photos", []).append(f"photo{i:02d}.jpg")
+                    save(jumelle)
+                auth.log_action("déclaration en double ignorée", f"{did} = {jumelle['id']} · {str(d.get('objet') or '')[:60]}", user=u["nom"])
+                return jsonify({"ok": True, "recu": jumelle["recu"], "deja": True})
             os.makedirs(_path(did, "photos"), exist_ok=True)
             photos = []
             for i, f in enumerate(request.files.getlist("photos")[:20], 1):
@@ -352,15 +507,17 @@ def register(app, load_config, scan_rfi_files, systems_summary):
                 f.save(_path(did, "photos", name))
                 photos.append(name)
             txt = lambda k, n=500: str(d.get(k) or "").strip()[:n]
+            jour = date_du_jour(txt("fait_le", 30))
             rec = {"id": did, "auteur": u["user"], "auteur_nom": u["nom"],
                    "ouvrage": txt("ouvrage", 10), "ouvrage_nom": txt("ouvrage_nom", 120),
                    "type": txt("type", 60), "type_nom": txt("type_nom", 120), "objet": txt("objet", 400),
-                   "localisation": txt("localisation", 300), "date_souhaitee": txt("date_souhaitee", 10),
+                   "localisation": txt("localisation", 300), "date_souhaitee": jour,
                    "remarque": txt("remarque", 2000), "gps": d.get("gps") if isinstance(d.get("gps"), dict) else None,
                    "fait_le": txt("fait_le", 30), "recu": dt.datetime.now().isoformat(timespec="seconds"),
                    "statut": "recue", "photos": photos}
             save(rec)
         auth.log_action("déclaration reçue", f"{rec['ouvrage']} {rec['objet'][:80]}", user=u["nom"])
+        notifier(rec)
         return jsonify({"ok": True, "recu": rec["recu"]})
 
     @app.route("/api/m/mes-declarations")
@@ -434,6 +591,8 @@ def register(app, load_config, scan_rfi_files, systems_summary):
                "date_souhaitee": txt("date_souhaitee", 10), "remarque": txt("remarque", 2000)}
         if not new["objet"]:
             return None, "L'objet ne peut pas être vide."
+        if source == "terrain":  # l'ingénieur ne choisit pas la date : c'est toujours le jour de la déclaration
+            new["date_souhaitee"] = d.get("date_souhaitee") or ""
         if new["date_souhaitee"] and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", new["date_souhaitee"]):
             return None, "Date souhaitée invalide."
         ref = referentiel.complet(load_config(), scan_rfi_files, systems_summary, pour_telephone=False)
@@ -519,6 +678,24 @@ def register(app, load_config, scan_rfi_files, systems_summary):
             auth.log_action("déclaration modifiée", f"{did} : " + ", ".join(champs))
         return jsonify(public(d, True))
 
+    @app.route("/api/declarations/<did>/supprimer", methods=["POST"])
+    def api_decl_suppr(did):
+        """Super admin : la déclaration quitte la liste. Elle est rangée dans declarations/_corbeille (jamais effacée)."""
+        if not ID_RE.match(did):
+            return jsonify({"error": "Identifiant invalide"}), 400
+        with _lock:
+            d = load(did)
+            if not d:
+                return jsonify({"error": "Déclaration introuvable"}), 404
+            corb = os.path.join(DIR, "_corbeille")
+            os.makedirs(corb, exist_ok=True)
+            d["supprime_le"] = dt.datetime.now().isoformat(timespec="seconds")
+            d["supprime_par"] = (auth.current_user() or {}).get("nom", "")
+            save(d)
+            os.replace(_path(did), os.path.join(corb, did + "_" + dt.datetime.now().strftime("%Y%m%d%H%M%S")))
+        auth.log_action("déclaration supprimée", f"{did} : {d.get('auteur_nom', '')} · {d.get('objet', '')[:80]}")
+        return jsonify({"ok": True})
+
     @app.route("/api/m/declaration/<did>/modifier", methods=["POST"])
     @need_token
     def api_m_decl_edit(u, did):
@@ -585,62 +762,79 @@ function idb(){return _db||(_db=new Promise((ok,ko)=>{const r=indexedDB.open('rf
   r.onsuccess=()=>{const db=r.result;db.onversionchange=()=>{db.close();_db=null};ok(db)};r.onerror=()=>{_db=null;ko(r.error)}}))}
 function tx(db,store,mode,fn){return new Promise((ok,ko)=>{const t=db.transaction(store,mode);const s=t.objectStore(store);const res=fn(s);
   t.oncomplete=()=>ok(res&&res.result!==undefined?res.result:res);t.onerror=()=>ko(t.error)})}
-let sending=null;
+let sending=null,sendingAt=0;
 const limite=ms=>(self.AbortSignal&&AbortSignal.timeout)?AbortSignal.timeout(ms):undefined;  // une requête bloquée ne bloque pas la file
 async function sendQueue(){
-  if(sending)return sending;
+  if(sending&&Date.now()-sendingAt<180000)return sending;
+  sendingAt=Date.now();
   sending=(async()=>{
     const db=await idb();
     const jeton=await tx(db,'kv','readonly',s=>s.get('jeton'));
-    if(!jeton)return {sent:0,pending:0};
+    if(!jeton){(await self.clients.matchAll({type:'window',includeUncontrolled:true})).forEach(c=>c.postMessage({envoyees:0,pending:1,erreur:'Reconnectez-vous'}));return {sent:0,pending:1}}
     const items=await tx(db,'file','readonly',s=>s.getAll());
-    let sent=0,pending=0,rapport=null;
-    for(const it of items.filter(i=>i.etat!=='envoyee'&&i.etat!=='echec')){
-      const fd=new FormData();fd.append('data',JSON.stringify(it.data));
-      if(it.kind==='modif'){  // modification d'une demande déjà au bureau
-        (it.photos||[]).forEach((b,i)=>fd.append('photos',b,'ajout'+(i+1)+'.jpg'));
-        let r;
-        try{r=await fetch('/api/m/declaration/'+encodeURIComponent(it.did)+'/modifier',{method:'POST',headers:{'X-Jeton':jeton},body:fd,signal:limite(120000)})}catch(e){pending=1;break}
-        if(r.status===401){await tx(db,'kv','readwrite',s=>s.put(true,'reconnexion'));break}
-        let j=null;try{j=await r.json()}catch(e){}
-        if(!r.ok||!j){if(j&&j.definitif){it.etat='echec';it.photos=[]}it.erreur=(j&&j.error)||('Erreur '+r.status);await tx(db,'file','readwrite',s=>s.put(it));if(!j)pending=1;continue}
-        await tx(db,'file','readwrite',s=>s.delete(it.id));sent++;continue;
-      }
-      (it.photos||[]).forEach((b,i)=>fd.append('photos',b,'photo'+(i+1)+'.jpg'));
-      let r;
-      try{r=await fetch('/api/m/declaration',{method:'POST',headers:{'X-Jeton':jeton},body:fd,signal:limite(120000)})}catch(e){pending=1;break}  // pas de réseau ou PC éteint : on réessaiera
-      if(r.status===401){await tx(db,'kv','readwrite',s=>s.put(true,'reconnexion'));break}
-      if(!r.ok){it.erreur='Erreur '+r.status;await tx(db,'file','readwrite',s=>s.put(it));continue}
-      const j=await r.json();
-      it.etat='envoyee';it.recu=j.recu;it.photos=[];it.nb_photos=(it.data.nb_photos||0);delete it.erreur;
-      await tx(db,'file','readwrite',s=>s.put(it));sent++;
-    }
-    // scans des panneaux, par lots de 200 (ajouts et suppressions)
-    if(!pending){
+    let sent=0,pending=0,rapport=null,erreur='';
+    // 1) scans des panneaux d'abord (petits, rapides), par lots de 200 ; ils ne sont plus bloqués par une déclaration en échec
+    {
       const sc=await tx(db,'scans','readonly',s=>s.getAll())||[];
-      const aj=sc.filter(x=>x.etat==='attente'),su=sc.filter(x=>x.etat==='suppr');
+      // supprimé avant tout envoi : part quand même, marqué « supprimé », pour que le bureau le voie en rouge
+      const aj=sc.filter(x=>x.etat==='attente'||(x.etat==='suppr'&&!x.recu)),su=sc.filter(x=>x.etat==='suppr'&&x.recu);
       for(let i=0;i<Math.max(aj.length,su.length);i+=200){
         const A=aj.slice(i,i+200),S=su.slice(i,i+200);
         let r;
         try{r=await fetch('/api/m/panneaux',{method:'POST',signal:limite(45000),headers:{'X-Jeton':jeton,'Content-Type':'application/json'},
-          body:JSON.stringify({ajouts:A.map(x=>({id:x.id,serie:x.serie,sc:x.sc,quart:x.quart,scanne_le:x.scanne_le,gps:x.gps||null})),suppressions:S.map(x=>x.id)})})}
-        catch(e){pending=1;break}
-        if(r.status===401){await tx(db,'kv','readwrite',s=>s.put(true,'reconnexion'));break}
-        if(!r.ok){pending=1;break}
-        const j=await r.json();
+          body:JSON.stringify({ajouts:A.map(x=>({id:x.id,serie:x.serie,sc:x.sc,quart:x.quart,scanne_le:x.scanne_le,gps:x.gps||null,liste:x.liste||'',
+            supprime:x.etat==='suppr'?1:0,supprime_le:x.supprime_le||null,modif:x.modif||null})),suppressions:S.map(x=>x.id)})})}
+        catch(e){pending=1;erreur='Bureau injoignable (réseau ou PC du bureau)';break}
+        if(r.status===401){await tx(db,'kv','readwrite',s=>s.put(true,'reconnexion'));erreur='Reconnectez-vous';break}
+        let j=null;try{j=await r.json()}catch(e){}
+        if(!r.ok||!j){pending=1;erreur='Scans refusés par le bureau : '+((j&&j.error)||('erreur '+r.status));break}
         await new Promise((ok,ko)=>{const t=db.transaction('scans','readwrite'),st=t.objectStore('scans');
-          for(const x of A){const g=st.get(x.id);g.onsuccess=()=>{const cur=g.result;
+          for(const x of A){if(x.etat==='suppr')continue;const g=st.get(x.id);g.onsuccess=()=>{const cur=g.result;
             // supprimé par l'ingénieur pendant l'envoi : reste « suppr » et partira au prochain envoi
             if(!cur||cur.etat!=='attente')return;
-            if(j.refus&&j.refus[x.id]){cur.etat='refuse';cur.refus=j.refus[x.id]}else{cur.etat='envoye';cur.recu=j.recu||new Date().toISOString();if(j.doublons&&j.doublons[x.id])cur.doublon=j.doublons[x.id]}
+            if(j.refus&&j.refus[x.id]){cur.etat='refuse';cur.refus=j.refus[x.id]}else{cur.etat='envoye';delete cur.modif;cur.recu=j.recu||new Date().toISOString();if(j.doublons&&j.doublons[x.id])cur.doublon=j.doublons[x.id]}
             st.put(cur)}}
           for(const id of (j.suppressions||[]))st.delete(id);
           t.oncomplete=ok;t.onerror=()=>ko(t.error)});
-        if(j.rapport){rapport=j.rapport;await tx(db,'kv','readwrite',s=>s.put(j.rapport,'pan_rapport'))}  // accusé de réception du bureau
+        if(j.rapport){rapport={...j.rapport,supprimes:(rapport&&rapport.supprimes||0)+(j.supprimes||0)};await tx(db,'kv','readwrite',s=>s.put(j.rapport,'pan_rapport'))}  // accusé de réception du bureau
+        else if(j.supprimes)rapport={supprimes:(rapport&&rapport.supprimes||0)+j.supprimes};
         sent+=A.length+S.length;
       }
     }
-    const cl=await self.clients.matchAll({type:'window',includeUncontrolled:true});cl.forEach(c=>c.postMessage({envoyees:sent,pending,rapport}));
+    // 2) déclarations, modifications, cartons
+    const pg=await tx(db,'kv','readonly',s=>s.get('envoi_page'));  // la page est déjà en train d'envoyer les demandes
+    if(!/injoignable|Reconnectez/i.test(erreur)&&!(pg&&Date.now()-pg<360000))for(const it of items.filter(i=>i.etat!=='envoyee'&&i.etat!=='echec')){
+      const fd=new FormData();fd.append('data',JSON.stringify(it.data));
+      if(it.kind==='carton'){  // carton de panneaux abîmé (non ouvert)
+        (it.photos||[]).forEach((b,i)=>fd.append('photos',b,'photo'+(i+1)+'.jpg'));
+        [].concat(it.packing||[]).forEach((b,i)=>fd.append('packing',b,'packing'+(i+1)+'.jpg'));
+        let r;
+        try{r=await fetch('/api/m/panneaux/carton',{method:'POST',headers:{'X-Jeton':jeton},body:fd,signal:limite(120000)})}catch(e){pending=1;erreur='Bureau injoignable (réseau ou PC du bureau)';break}
+        if(r.status===401){await tx(db,'kv','readwrite',s=>s.put(true,'reconnexion'));erreur='Reconnectez-vous';break}
+        let j=null;try{j=await r.json()}catch(e){}
+        if(!r.ok||!j){if(j&&j.definitif){it.etat='echec';it.photos=[]}it.erreur=(j&&j.error)||('Erreur '+r.status);await tx(db,'file','readwrite',s=>s.put(it));if(!j)pending=1;erreur=it.erreur;continue}
+        it.etat='envoyee';it.recu=j.recu;it.nb_photos=(it.nb_old||0)+(it.photos||[]).length;it.photos=[];it.packing=null;delete it.erreur;
+        await tx(db,'file','readwrite',s=>s.put(it));sent++;continue;
+      }
+      if(it.kind==='modif'){  // modification d'une demande déjà au bureau
+        (it.photos||[]).forEach((b,i)=>fd.append('photos',b,'ajout'+(i+1)+'.jpg'));
+        let r;
+        try{r=await fetch('/api/m/declaration/'+encodeURIComponent(it.did)+'/modifier',{method:'POST',headers:{'X-Jeton':jeton},body:fd,signal:limite(120000)})}catch(e){pending=1;erreur='Bureau injoignable (réseau ou PC du bureau)';break}
+        if(r.status===401){await tx(db,'kv','readwrite',s=>s.put(true,'reconnexion'));erreur='Reconnectez-vous';break}
+        let j=null;try{j=await r.json()}catch(e){}
+        if(!r.ok||!j){if(j&&j.definitif){it.etat='echec';it.photos=[]}it.erreur=(j&&j.error)||('Erreur '+r.status);await tx(db,'file','readwrite',s=>s.put(it));if(!j)pending=1;erreur=it.erreur;continue}
+        await tx(db,'file','readwrite',s=>s.delete(it.id));sent++;continue;
+      }
+      (it.photos||[]).forEach((b,i)=>fd.append('photos',b,'photo'+(i+1)+'.jpg'));
+      let r;
+      try{r=await fetch('/api/m/declaration',{method:'POST',headers:{'X-Jeton':jeton},body:fd,signal:limite(120000)})}catch(e){pending=1;erreur='Bureau injoignable (réseau ou PC du bureau)';break}  // pas de réseau ou PC éteint : on réessaiera
+      if(r.status===401){await tx(db,'kv','readwrite',s=>s.put(true,'reconnexion'));break}
+      if(!r.ok){it.erreur='Erreur '+r.status;await tx(db,'file','readwrite',s=>s.put(it));erreur='Déclaration refusée par le bureau ('+it.erreur+')';continue}
+      const j=await r.json();
+      it.etat='envoyee';it.recu=j.recu;it.photos=[];it.nb_photos=(it.data.nb_photos||0);delete it.erreur;
+      await tx(db,'file','readwrite',s=>s.put(it));sent++;
+    }
+    const cl=await self.clients.matchAll({type:'window',includeUncontrolled:true});cl.forEach(c=>c.postMessage({envoyees:sent,pending,rapport,erreur}));
     return {sent,pending};
   })().finally(()=>{sending=null});
   return sending;
@@ -656,40 +850,44 @@ MOBILE_PAGE = r"""<!doctype html>
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>RFI Terrain</title>
 <style>
-:root{--bg:#f4f5f7;--card:#fff;--ink:#1d2330;--mut:#6b7280;--line:#dfe3ea;--acc:#1f5fbf;--ok:#16794a;--warn:#b25b00;--err:#b42318}
+:root{--bg:#f4f5f7;--card:#fff;--ink:#1d2330;--mut:#4b5563;--line:#dfe3ea;--acc:#1f5fbf;--ok:#16794a;--warn:#b25b00;--err:#b42318}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 -apple-system,"Segoe UI",Roboto,sans-serif;padding-bottom:env(safe-area-inset-bottom)}
 header{background:#1d2330;color:#fff;padding:12px 16px;padding-top:calc(12px + env(safe-area-inset-top));display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:5}
 header b{flex:1;font-size:17px}#net{font-size:12px;padding:3px 8px;border-radius:999px;background:#16794a}#net.off{background:#b42318}
 main{padding:14px;max-width:640px;margin:0 auto}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
-label{display:block;font-size:13px;color:var(--mut);margin:12px 0 4px}
+label{display:block;font-size:15px;color:var(--mut);margin:14px 0 5px}
+.req{color:var(--err);font-weight:700}.ferr{color:var(--err);font-size:14px;font-weight:600;margin-top:5px}.bad,.bad:focus{border-color:var(--err)!important;outline:2px solid var(--err);box-shadow:0 0 0 2px rgba(180,35,24,.2)}
+.datev{padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:#f4f5f7;font-weight:600}
+.phb{display:flex;gap:8px}.phb label{margin:0;flex:2;text-align:center;color:#fff;font-size:16px}.phb label.sec{flex:1;color:var(--ink)}
+.ban{padding:14px;border-radius:10px;margin-bottom:12px;font-size:16px;font-weight:600}.ban.ok{background:#e7f6ee;color:var(--ok)}.ban.wait{background:#fff4e5;color:var(--warn)}
 input,select,textarea{width:100%;font:inherit;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:#fff;color:var(--ink)}
 textarea{min-height:80px}
 .btn{display:block;width:100%;border:0;border-radius:10px;padding:14px;font:inherit;font-weight:600;background:var(--acc);color:#fff;margin-top:14px}
 .btn.sec{background:#e8edf5;color:var(--ink)}.btn:disabled{opacity:.5}
 .tabs{display:flex;gap:8px;margin-bottom:14px}.tabs button{flex:1;padding:10px;border-radius:9px;border:1px solid var(--line);background:#fff;font:inherit}
 .tabs button.on{background:#1d2330;color:#fff;border-color:#1d2330}
-.ph{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.ph div{position:relative}.ph img{width:84px;height:84px;object-fit:cover;border-radius:8px}
-.ph button{position:absolute;top:-6px;right:-6px;width:24px;height:24px;border-radius:50%;border:0;background:var(--err);color:#fff}
+.ph{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px}.ph div{display:flex;flex-direction:column;gap:6px;width:84px}.ph img{width:84px;height:84px;object-fit:cover;border-radius:8px}
+.ph button{width:84px;min-height:44px;border-radius:8px;border:0;background:#fdecea;color:var(--err);font:inherit;font-size:14px;font-weight:600}
 .it{border-bottom:1px solid var(--line);padding:10px 0}.it:last-child{border:0}
 .tag{display:inline-block;font-size:12px;font-weight:600;border-radius:6px;padding:2px 8px}
 .t-wait{background:#fff4e5;color:var(--warn)}.t-ok{background:#e7f6ee;color:var(--ok)}.t-rfi{background:#e8f0fd;color:#1f4f9a}.t-ko{background:#fdecea;color:var(--err)}
-.small{font-size:13px;color:var(--mut)}.msg{padding:10px 12px;border-radius:9px;margin-top:10px;font-size:14px}
+.small{font-size:14px;color:var(--mut)}.msg{padding:10px 12px;border-radius:9px;margin-top:10px;font-size:14px}
 .msg.ok{background:#e7f6ee;color:var(--ok)}
-.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:8px 0;text-align:center}.kp b{display:block;font-size:22px}.kp span{font-size:11.5px;color:var(--mut)}
+.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:8px 0;text-align:center}.kp b{display:block;font-size:22px}.kp span{font-size:13px;color:var(--mut)}
 #rapToast{position:fixed;left:12px;right:12px;bottom:calc(16px + env(safe-area-inset-bottom));background:#16794a;color:#fff;padding:12px 14px;border-radius:10px;font-size:14.5px;z-index:60;box-shadow:0 4px 16px #0004}
 .mono{font-family:ui-monospace,Consolas,monospace}
 .sync{display:flex;gap:10px;align-items:center;margin-bottom:12px}
-.sync button{flex:none;border:1px solid var(--line);background:#fff;border-radius:9px;padding:9px 12px;font:inherit;font-weight:600;color:var(--ink)}
+.sync button{flex:none;border:1px solid var(--line);background:#fff;border-radius:9px;padding:9px 14px;min-height:48px;font:inherit;font-weight:600;color:var(--ink)}
 .sync button:disabled{opacity:.5}.sync span{font-size:12.5px;color:var(--mut);line-height:1.3}
 #inst,#maj{max-width:640px;margin:0 auto;padding:14px 14px 0}#inst:empty,#maj:empty{display:none}
 .maj{background:#1f5fbf;color:#fff;border-radius:12px;padding:12px 14px}.maj .small{color:#dbe6fa;white-space:pre-line}
-.maj .btn{background:#fff;color:#1f5fbf;margin-top:10px}.maj.fait{background:#16794a}.maj .x{border:0;background:transparent;color:#fff;font-size:20px;padding:4px 8px;flex:none;align-self:flex-start}
+.maj .btn{background:#fff;color:#1f5fbf;margin-top:10px}.maj.fait{background:#16794a}.maj .x{border:0;background:transparent;color:#fff;font-size:20px;padding:4px 8px;min-width:48px;min-height:48px;flex:none;align-self:flex-start}
 #majBloc{position:fixed;inset:0;z-index:60;background:rgba(29,35,48,.92);display:flex;align-items:center;justify-content:center;padding:20px}
 #majBloc .maj{max-width:420px;width:100%}
 .inst{background:#fff;border:2px solid var(--acc);border-radius:12px;padding:12px 14px;box-shadow:0 2px 10px rgba(31,95,191,.15)}
-.inst .x{border:0;background:transparent;font-size:20px;color:var(--mut);padding:4px 8px;align-self:flex-start;flex:none}
+.inst .x{border:0;background:transparent;font-size:20px;color:var(--mut);padding:4px 8px;min-width:48px;min-height:48px;align-self:flex-start;flex:none}
 .inst ol{margin:10px 0 0;padding-left:20px}.inst li{margin:4px 0}
 .inst .btn{margin-top:10px}
 .del{border:0;background:#fdecea;color:var(--err);border-radius:8px;padding:10px 12px;font-size:16px}
@@ -700,11 +898,16 @@ textarea{min-height:80px}
 #scan .sbar{background:#1d2330;color:#fff;padding:12px 14px calc(12px + env(safe-area-inset-bottom))}
 #scan .slast{font-family:ui-monospace,Consolas,monospace;padding:10px;border-radius:8px;margin:8px 0;background:#2b3446;word-break:break-all}
 #scan .slast.ok{background:#16794a}#scan .slast.ko{background:#b42318}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0}
+.chip{border:1px solid var(--line);background:#fff;border-radius:18px;padding:7px 12px;font:inherit;font-size:14px;color:var(--ink)}
+.chip small{display:block;font-size:11px;color:var(--mut)}.chip.on{background:#1d2330;color:#fff;border-color:#1d2330}.chip.on small{color:#cfd6e4}
+.btn.pm{width:52px;margin:0;font-size:22px;padding:8px 0}
 #scan .btn{margin-top:0}.msg.err{background:#fdecea;color:var(--err)}.msg.warn{background:#fff4e5;color:var(--warn)}
 </style></head><body>
 <header><b>RFI Terrain</b><span id="net">en ligne</span></header>
 <div id="maj"></div><div id="inst"></div>
 <main id="app"></main>
+<div style="text-align:center;color:#9aa3b2;font-size:12px;padding:6px 0 18px">RFI Terrain · version <span id="appNom"></span></div>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -721,7 +924,7 @@ const uuid=()=>(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+'-
 let JETON=null,NOM='',REF=null,TAB='new',PHOTOS=[],GPS=null;
 if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();  // demande au téléphone de ne pas effacer la file
 // ---------- mises à jour publiées par le bureau
-const APP_VERSION=parseInt('__APP_VERSION__',10)||1;
+const APP_VERSION=parseInt('__APP_VERSION__',10)||1,APP_NOM='__APP_NOM__';
 let MAJ=null;
 async function checkMaj(){
   if(!navigator.onLine)return;
@@ -736,7 +939,8 @@ async function checkMaj(){
 function showMaj(){
   const b=$('maj');const old=$('majBloc');if(old)old.remove();
   if(!MAJ){b.innerHTML='';return}
-  const html=`<div class="maj"><div style="display:flex;gap:8px"><div style="flex:1;min-width:0"><b>🔄 ${MAJ.obligatoire?'Mise à jour obligatoire':'Nouvelle version de l\'application'}</b>
+  const html=`<div class="maj"><div style="display:flex;gap:8px"><div style="flex:1;min-width:0"><b>🔄 ${MAJ.obligatoire?'Mise à jour obligatoire':'Nouvelle version de l\'application'}${MAJ.nom?' – version '+esc(MAJ.nom):''}</b>
+    <div class="small">Version actuelle du téléphone : ${esc(APP_NOM)}</div>
     <div class="small" style="margin-top:4px">${esc(MAJ.notes)}</div></div>
     ${MAJ.obligatoire?'':`<button class="x" onclick="MAJ=null;showMaj()" aria-label="Plus tard" title="Plus tard">✕</button>`}</div>
     <button class="btn" id="majGo" onclick="majNow()">Mettre à jour maintenant</button>
@@ -760,12 +964,13 @@ function majFaite(){  // après la mise à jour : ce qui a changé
   const dep=+localStorage.getItem('maj_depuis')||0;if(!dep||dep>=APP_VERSION)return;
   localStorage.removeItem('maj_depuis');
   fetch('/api/m/version',{cache:'no-store'}).then(r=>r.json()).then(j=>{if(j.version!==APP_VERSION)return;
-    $('maj').innerHTML=`<div class="maj fait"><div style="display:flex;gap:8px"><div style="flex:1;min-width:0"><b>✔ Application mise à jour</b>
+    $('maj').innerHTML=`<div class="maj fait"><div style="display:flex;gap:8px"><div style="flex:1;min-width:0"><b>✔ Application mise à jour – version ${esc(APP_NOM)}</b>
       <div class="small" style="margin-top:4px">${esc(j.notes)}</div></div><button class="x" onclick="$('maj').innerHTML=''">✕</button></div></div>`}).catch(()=>{});
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkMaj()});
 addEventListener('online',checkMaj);
 majFaite();
+$('appNom').textContent=APP_NOM;
 // ---------- installation de l'app sur l'écran d'accueil (proposée à chaque ouverture dans le navigateur)
 const STANDALONE=()=>matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
 const UA=navigator.userAgent;
@@ -806,16 +1011,82 @@ addEventListener('online',()=>{netState();flush()});addEventListener('offline',n
 let SW=null;
 if('serviceWorker' in navigator){navigator.serviceWorker.register('/m/sw.js',{scope:'/m'}).then(r=>{SW=r});
   navigator.serviceWorker.addEventListener('message',e=>{if(e.data&&e.data.envoyees!==undefined)afterFlush(e.data)})}
+// envoi des scans directement par la page (ne dépend pas du service worker, qui peut rester bloqué sur certains téléphones)
+let ENV=null;
+function envoyerScans(){
+  if(ENV)return ENV;
+  ENV=(async()=>{
+    if(!JETON||!navigator.onLine)return {n:0,err:navigator.onLine?'':'Pas de réseau'};
+    const sc=await scansAll();
+    const aj=sc.filter(x=>x.etat==='attente'||(x.etat==='suppr'&&!x.recu)),su=sc.filter(x=>x.etat==='suppr'&&x.recu);
+    let n=0,rap=null,sup=0,err='';
+    for(let i=0;i<Math.max(aj.length,su.length);i+=100){
+      const A=aj.slice(i,i+100),S=su.slice(i,i+100);
+      let r;
+      try{r=await fetch('/api/m/panneaux',{method:'POST',headers:{'X-Jeton':JETON,'X-Version':String(APP_VERSION),'Content-Type':'application/json'},
+        signal:AbortSignal.timeout?AbortSignal.timeout(60000):undefined,
+        body:JSON.stringify({ajouts:A.map(x=>({id:x.id,serie:x.serie,sc:x.sc,quart:x.quart,scanne_le:x.scanne_le,gps:x.gps||null,liste:x.liste||'',
+          supprime:x.etat==='suppr'?1:0,supprime_le:x.supprime_le||null,modif:x.modif||null})),suppressions:S.map(x=>x.id)})})}
+      catch(e){err='Bureau injoignable (réseau ou PC du bureau)';break}
+      if(r.status===401){err='Reconnectez-vous';break}
+      let j=null;try{j=await r.json()}catch(e){}
+      if(!r.ok||!j){err='Scans refusés par le bureau : '+((j&&j.error)||('erreur '+r.status));break}
+      await tx('scans','readwrite',st=>{
+        for(const x of A){if(x.etat==='suppr')continue;const g=st.get(x.id);g.onsuccess=()=>{const cur=g.result;if(!cur||cur.etat!=='attente')return;
+          if(j.refus&&j.refus[x.id]){cur.etat='refuse';cur.refus=j.refus[x.id]}else{cur.etat='envoye';delete cur.modif;cur.recu=j.recu||new Date().toISOString();if(j.doublons&&j.doublons[x.id])cur.doublon=j.doublons[x.id]}
+          st.put(cur)}}
+        for(const id of (j.suppressions||[]))st.delete(id)});
+      if(j.rapport){rap=j.rapport;await kvSet('pan_rapport',j.rapport)}
+      sup+=j.supprimes||0;n+=A.length+S.length;
+    }
+    return {n,rap,sup,err};
+  })().catch(e=>({n:0,err:String(e&&e.message||e)})).finally(()=>{ENV=null});
+  return ENV}
+// envoi des demandes, modifications et cartons (avec photos) directement par la page, une par une
+let ENVF=null,PROG='';
+function envoyerFile(){
+  if(ENVF)return ENVF;
+  ENVF=(async()=>{
+    if(!JETON||!navigator.onLine)return {n:0,err:navigator.onLine?'':'Pas de réseau'};
+    const items=((await tx('file','readonly',s=>s.getAll()))||[]).filter(enAttente);
+    let n=0,err='',k=0;
+    for(const it of items){
+      k++;PROG=`Envoi ${k}/${items.length}…`;syncTxt();
+      await kvSet('envoi_page',Date.now());  // le service worker ne renvoie pas en même temps
+      const fd=new FormData();fd.append('data',JSON.stringify(it.data));let url;
+      if(it.kind==='carton'){(it.photos||[]).forEach((b,i)=>fd.append('photos',b,'photo'+(i+1)+'.jpg'));
+        [].concat(it.packing||[]).forEach((b,i)=>fd.append('packing',b,'packing'+(i+1)+'.jpg'));url='/api/m/panneaux/carton'}
+      else if(it.kind==='modif'){(it.photos||[]).forEach((b,i)=>fd.append('photos',b,'ajout'+(i+1)+'.jpg'));url='/api/m/declaration/'+encodeURIComponent(it.did)+'/modifier'}
+      else{(it.photos||[]).forEach((b,i)=>fd.append('photos',b,'photo'+(i+1)+'.jpg'));url='/api/m/declaration'}
+      let r;
+      try{r=await fetch(url,{method:'POST',headers:{'X-Jeton':JETON,'X-Version':String(APP_VERSION)},body:fd,signal:AbortSignal.timeout?AbortSignal.timeout(300000):undefined})}
+      catch(e){err=navigator.onLine?'Bureau injoignable ou réseau trop lent pour les photos':'Pas de réseau';break}
+      if(r.status===401){err='Reconnectez-vous';break}
+      let j=null;try{j=await r.json()}catch(e){}
+      if(!r.ok||!j){if(j&&j.definitif){it.etat='echec';it.photos=[]}it.erreur=(j&&j.error)||('Erreur '+r.status);await tx('file','readwrite',s=>s.put(it));err=it.erreur;continue}
+      if(it.kind==='modif')await tx('file','readwrite',s=>s.delete(it.id));
+      else{const nb=it.kind==='carton'?(it.nb_old||0)+(it.photos||[]).length:(it.data.nb_photos||(it.photos||[]).length);
+        Object.assign(it,{etat:'envoyee',recu:j.recu,nb_photos:nb,photos:[]});if(it.kind==='carton')it.packing=null;delete it.erreur;
+        await tx('file','readwrite',s=>s.put(it))}
+      n++;
+    }
+    await kvDel('envoi_page');
+    return {n,err};
+  })().catch(e=>({n:0,err:String(e&&e.message||e)})).finally(()=>{ENVF=null;PROG=''});
+  return ENVF}
 async function flush(){
+  if(!SYNC){const d=await envoyerScans();if(d.n)afterFlush({envoyees:d.n,pending:0,rapport:d.rap?{...d.rap,supprimes:d.sup}:(d.sup?{supprimes:d.sup}:null)})  // scans d'abord
+    const f=await envoyerFile();if(f.n||f.err)afterFlush({envoyees:f.n,pending:f.err?1:0,erreur:f.err})}  // puis les demandes avec photos
   // demande l'envoi : synchro en arrière-plan (Android) + envoi immédiat par le service worker
   try{const r=await navigator.serviceWorker.ready;if(r.sync)await r.sync.register('envoi-declarations');
     (r.active||navigator.serviceWorker.controller)&&(r.active||navigator.serviceWorker.controller).postMessage('envoyer')}catch(e){}
 }
 function rapToast(r){let d=$('rapToast');if(!d){d=document.createElement('div');d.id='rapToast';d.onclick=()=>d.remove();document.body.appendChild(d)}
-  d.innerHTML='✔ Rapport reçu par le bureau à '+new Date(r.recu).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})+' : <b>'+r.n+'</b> panneau(x).';
+  d.innerHTML=(r.recu?'✔ '+(r.nom?'Liste « '+esc(r.nom)+' » reçue':'Rapport reçu')+' par le bureau à '+new Date(r.recu).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})+' : <b>'+r.n+'</b> panneau(x).':'✔ Reçu par le bureau.')+(r.supprimes?' <b style="color:#ffb4ab">'+r.supprimes+' supprimé(s)</b> signalé(s) au bureau.':'');
   clearTimeout(d._t);d._t=setTimeout(()=>d.remove(),6000)}
 async function afterFlush(e){if(await kvGet('reconnexion')){await kvDel('reconnexion');await kvDel('jeton');JETON=null;return render()}
   if(e&&e.envoyees&&!e.pending&&!(await nbAttente()))localStorage.setItem('derniere_synchro',new Date().toISOString());
+  if(e&&e.erreur&&!SYNC&&(await nbAttente()))SYNC_MSG=`<span style="color:var(--err)">⚠ Pas encore reçu par le bureau : ${esc(e.erreur)}</span>`;
   syncTxt();
   if(e&&e.rapport&&e.envoyees)rapToast(e.rapport);
   if(TAB==='list'&&!SCAN)render();if(TAB==='pan'&&!SCAN)viewPan();
@@ -829,20 +1100,24 @@ async function flushWait(){
   const reg=await Promise.race([navigator.serviceWorker.ready,new Promise(ok=>setTimeout(ok,5000))]);
   if(!reg)return {envoyees:0,pending:1,sansSw:true};
   return new Promise(ok=>{let fini=false;
-  const h=e=>{if(e.data&&e.data.envoyees!==undefined){fini=true;navigator.serviceWorker.removeEventListener('message',h);ok({envoyees:e.data.envoyees,pending:e.data.pending})}};
+  const h=e=>{if(e.data&&e.data.envoyees!==undefined){fini=true;navigator.serviceWorker.removeEventListener('message',h);ok({envoyees:e.data.envoyees,pending:e.data.pending,erreur:e.data.erreur||''})}};
   navigator.serviceWorker.addEventListener('message',h);flush();
-  setTimeout(()=>{if(!fini){navigator.serviceWorker.removeEventListener('message',h);ok({envoyees:0,pending:1})}},30000)})}
+  setTimeout(()=>{if(!fini){navigator.serviceWorker.removeEventListener('message',h);ok({envoyees:0,pending:1,lent:true})}},30000)})}
 async function nbAttente(){const q=await tx('file','readonly',s=>s.getAll())||[];const sc=await tx('scans','readonly',s=>s.getAll())||[];
   return q.filter(enAttente).length+sc.filter(x=>x.etat==='attente'||x.etat==='suppr').length}
 async function syncTxt(){const el=$('syncTxt');if(!el)return;
   const d=localStorage.getItem('derniere_synchro'),att=await nbAttente();
   const quand=d?new Date(d).toLocaleString('fr-FR',{weekday:new Date(d).toDateString()===new Date().toDateString()?undefined:'short',hour:'2-digit',minute:'2-digit'}):'jamais';
-  el.innerHTML=SYNC?'⏳ Synchronisation…':(SYNC_MSG?SYNC_MSG+'<br>':'')+`Dernière synchro : ${quand}${att?` · <b style="color:var(--warn)">${att} en attente</b>`:''}`}
+  el.innerHTML=SYNC?'⏳ Synchronisation… '+PROG:(SYNC_MSG?SYNC_MSG+'<br>':'')+`Dernière synchro : ${quand}${att?` · <b style="color:var(--warn)">${att} en attente</b>`:''}`}
 async function synchroniser(manuel){
   if(SYNC||!JETON)return;SYNC=true;SYNC_MSG='';syncTxt();
   const b=$('syncBtn');if(b)b.disabled=true;
   let res={envoyees:0,pending:0},joignable=false;
-  try{res=await flushWait();
+  let d={n:0};
+  try{d=await envoyerScans();
+    if(d.n&&(d.rap||d.sup))rapToast(d.rap?{...d.rap,supprimes:d.sup}:{supprimes:d.sup});
+    const f=await envoyerFile();  // demandes avec photos : envoyées par la page, sans dépendre du service worker
+    res={envoyees:d.n+f.n,pending:f.err?1:0,erreur:d.err||f.err||''};
     const r=await fetch('/api/m/version',{cache:'no-store',headers:{'X-Jeton':JETON,'X-Version':String(APP_VERSION)},signal:AbortSignal.timeout?AbortSignal.timeout(15000):undefined});joignable=r.ok;
     if(joignable){await loadRef();checkMaj()}}catch(e){joignable=false}
   const att=await nbAttente();
@@ -850,11 +1125,12 @@ async function synchroniser(manuel){
   SYNC=false;
   if(res.sansSw)SYNC_MSG='<span style="color:var(--err)">⚠ Envoi impossible dans ce navigateur : ouvrez l\'app par son adresse https.</span>';
   else if(!joignable)SYNC_MSG=`<span style="color:var(--err)">⚠ Bureau injoignable${navigator.onLine?' (PC éteint ou coupé)':' (pas de réseau)'} : rien n'est perdu, réessayez plus tard.</span>`;
+  else if(att)SYNC_MSG=`<span style="color:var(--err)">⚠ ${att} élément(s) pas encore reçu(s) par le bureau${res.erreur?' : '+esc(res.erreur):res.lent?' : les déclarations avec photos partent lentement, l\'envoi continue en arrière-plan':''}.</span>`;
   else if(manuel||res.envoyees)SYNC_MSG=`<span style="color:var(--ok)">✔ ${res.envoyees?res.envoyees+' élément(s) envoyé(s) au bureau':'Tout est à jour'}</span>`;
   if(manuel&&navigator.vibrate)navigator.vibrate(joignable?40:[100,60,100]);
   if(!SCAN&&(TAB==='list'||TAB==='pan'))await render();else await syncTxt();
   if(b)b.disabled=false;
-  if(SYNC_MSG&&joignable)setTimeout(()=>{SYNC_MSG='';syncTxt()},8000);
+  if(SYNC_MSG&&joignable&&!att)setTimeout(()=>{SYNC_MSG='';syncTxt()},8000);
 }
 setInterval(()=>{if(navigator.onLine)synchroniser(false)},SYNC_AUTO);
 // ---------- API
@@ -894,37 +1170,53 @@ async function render(){
 }
 function viewNew(){
   const O=(REF&&REF.ouvrages)||[];
-  const last=localStorage.getItem('m_ouv')||'';
+  const last=localStorage.getItem('m_ouv')||'',lastOk=O.some(o=>o.code===last);
   $('view').innerHTML=`<div class="card">
-   <label>Ouvrage</label><select id="fOuv" onchange="fillTypes()">${O.map(o=>`<option value="${o.code}" ${o.code===last?'selected':''}>${o.code} — ${esc(o.nom)}</option>`).join('')||'<option value="">(liste non chargée : connectez-vous une fois avec du réseau)</option>'}</select>
-   <label>Type de travail</label><select id="fType" onchange="suggest()"></select>
-   <label>Localisation (sous-champ, lignes, axe, zone…)</label><input id="fLoc" placeholder="ex. sous champ 14 A lignes 01 à 05" oninput="suggest()">
-   <label>Objet de la demande d'inspection</label><textarea id="fObj" oninput="this.dataset.edit=1"></textarea>
-   <label>Date souhaitée de l'inspection</label><input id="fDate" type="date">
-   <label>Remarque (facultatif)</label><textarea id="fRem" style="min-height:60px"></textarea>
-   <label>Photos</label><input id="fPh" type="file" accept="image/*" capture="environment" multiple onchange="addPhotos(this)">
+   <div class="small">Les champs marqués <span class="req">*</span> sont obligatoires.</div>
+   <label for="fOuv">Ouvrage <span class="req">*</span></label><select id="fOuv" onchange="fillTypes()">${O.length?(lastOk?'':'<option value="" selected>— choisir l\'ouvrage —</option>')+O.map(o=>`<option value="${o.code}" ${o.code===last?'selected':''}>${o.code} — ${esc(o.nom)}</option>`).join(''):'<option value="">(liste non chargée : connectez-vous une fois avec du réseau)</option>'}</select>
+   <label for="fType">Type de travail <span class="req">*</span></label><select id="fType" onchange="suggest()"></select>
+   <label for="fLoc">Localisation (sous-champ, lignes, axe, zone…)</label><input id="fLoc" placeholder="ex. sous champ 14 A lignes 01 à 05" oninput="suggest()">
+   <label for="fObj">Objet de la demande d'inspection <span class="req">*</span></label><textarea id="fObj" oninput="this.dataset.edit=1"></textarea>
+   <label>Date de la déclaration</label><div class="datev" id="fDateTxt"></div><input id="fDate" type="hidden">
+   <label for="fRem">Remarque (facultatif)</label><textarea id="fRem" style="min-height:60px"></textarea>
+   <label>Photos</label>${phPick()}
    <div class="ph" id="phs"></div>
    <div class="small" id="gpsTxt" style="margin-top:8px"></div>
    <button class="btn" id="go" onclick="submitDecl()">Envoyer la demande</button><div id="fMsg"></div></div>`;
-  $('fDate').value=new Date().toISOString().slice(0,10);
-  fillTypes();showPhotos();getGps();
+  {const n=new Date();$('fDate').value=new Date(n.getTime()-n.getTimezoneOffset()*60000).toISOString().slice(0,10);$('fDateTxt').textContent='Date : '+frDate($('fDate').value)+' (aujourd\'hui)'}
+  fillTypes();showPhotos();getGps();champsVivants();
 }
+const frDate=v=>v?v.split('-').reverse().join('/'):'';
+// photos : un appui = une photo (appareil photo) ; « Galerie » pour en choisir plusieurs déjà prises
+function phPick(){return `<div class="phb" id="fPhW"><label class="btn">📷 Prendre une photo<input type="file" accept="image/*" capture="environment" hidden onchange="addPhotos(this)"></label>
+   <label class="btn sec">🖼 Galerie<input type="file" accept="image/*" multiple hidden onchange="addPhotos(this)"></label></div>`}
+// erreurs affichées sous le champ concerné
+function clrErr(el){(el?[el]:document.querySelectorAll('.bad')).forEach(e=>{e.classList.remove('bad');const n=e.nextElementSibling;if(n&&n.classList.contains('ferr'))n.remove()})}
+function fErr(id,msg){clrErr();const e=$(id);if(!e)return;e.classList.add('bad');e.insertAdjacentHTML('afterend',`<div class="ferr" role="alert">⚠ ${esc(msg)}</div>`);
+  e.scrollIntoView({behavior:'smooth',block:'center'});if(e.focus&&e.tagName!=='DIV')setTimeout(()=>e.focus({preventScroll:true}),300)}
+function champsVivants(){['fOuv','fType','fObj'].forEach(id=>{const e=$(id);if(e){e.addEventListener('change',()=>clrErr(e));e.addEventListener('input',()=>clrErr(e))}})}
+const PH_TOT=20,nbPh=()=>PHOTOS.length+(EDIT&&TAB==='edit'?EDIT.srvPh.length-EDIT.suppr.size:0);
 function fillTypes(){const o=((REF&&REF.ouvrages)||[]).find(x=>x.code===$('fOuv').value);
-  $('fType').innerHTML=(o?o.types:[]).map(t=>`<option value="${esc(t.key)}">${esc(t.nom)}</option>`).join('')+'<option value="autre">Autre</option>';suggest()}
+  $('fType').innerHTML='<option value="">— choisir le type —</option>'+(o?o.types:[]).map(t=>`<option value="${esc(t.key)}">${esc(t.nom)}</option>`).join('')+'<option value="autre">Autre</option>';suggest()}
 function suggest(){const f=$('fObj');if(f.dataset.edit)return;const t=$('fType').selectedOptions[0];
-  const lab=t&&t.value!=='autre'?t.textContent.replace(/\s*–\s*/,' ').toLowerCase():'';const loc=$('fLoc').value.trim();
+  const lab=t&&t.value&&t.value!=='autre'?t.textContent.replace(/\s*–\s*/,' ').toLowerCase():'';const loc=$('fLoc').value.trim();
   f.value=lab?('Réception '+lab+(loc?' '+loc:'')).replace(/réception réception/,'réception'):(loc?loc:'')}
 function getGps(){if(!navigator.geolocation)return;navigator.geolocation.getCurrentPosition(p=>{GPS={lat:+p.coords.latitude.toFixed(6),lon:+p.coords.longitude.toFixed(6),precision:Math.round(p.coords.accuracy)};
   if($('gpsTxt'))$('gpsTxt').textContent=`📍 Position enregistrée (±${GPS.precision} m)`},()=>{},{enableHighAccuracy:true,timeout:15000,maximumAge:60000})}
-async function addPhotos(inp){for(const f of inp.files){try{PHOTOS.push(await shrink(f))}catch(e){}}inp.value='';showPhotos()}
+async function addPhotos(inp){let trop=false;for(const f of inp.files){if(nbPh()>=PH_TOT){trop=true;break}try{PHOTOS.push(await shrink(f))}catch(e){}}inp.value='';showPhotos();
+  if(trop)fErr('fPhW',PH_TOT+' photos au maximum : les autres n\'ont pas été ajoutées.');else clrErr($('fPhW'))}
 function shrink(file){return new Promise((ok,ko)=>{const img=new Image();img.onload=()=>{const m=1600,k=Math.min(1,m/Math.max(img.width,img.height));
   const c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);c.getContext('2d').drawImage(img,0,0,c.width,c.height);
   c.toBlob(b=>{URL.revokeObjectURL(img.src);b?ok(b):ko()},'image/jpeg',0.8)};img.onerror=ko;img.src=URL.createObjectURL(file)})}
-function showPhotos(){if(!$('phs'))return;$('phs').innerHTML=PHOTOS.map((b,i)=>`<div><img src="${URL.createObjectURL(b)}"><button onclick="PHOTOS.splice(${i},1);showPhotos()">×</button></div>`).join('')}
+function showPhotos(){if(!$('phs'))return;$('phs').innerHTML=PHOTOS.map((b,i)=>`<div><img src="${URL.createObjectURL(b)}"><button onclick="PHOTOS.splice(${i},1);showPhotos()" aria-label="Retirer la photo ${i+1}">✕ Retirer</button></div>`).join('')}
 async function submitDecl(){
   const o=((REF&&REF.ouvrages)||[]).find(x=>x.code===$('fOuv').value),t=$('fType').selectedOptions[0];
-  if(!o){$('fMsg').innerHTML='<div class="msg err">Choisissez l\'ouvrage.</div>';return}
-  if(!$('fObj').value.trim()){$('fMsg').innerHTML='<div class="msg err">Écrivez l\'objet de la demande.</div>';return}
+  if(!o)return fErr('fOuv','Choisissez l\'ouvrage.');
+  if(!$('fType').value)return fErr('fType','Choisissez le type de travail.');
+  if(!$('fObj').value.trim())return fErr('fObj','Écrivez l\'objet de la demande.');
+  if(PHOTOS.length>PH_TOT)return fErr('fPhW',PH_TOT+' photos au maximum.');
+  if(window._envoi)return;window._envoi=true;const go=$('go');if(go){go.disabled=true;go.textContent='Envoi en cours…'}
+  try{
   const data={id:uuid(),ouvrage:o.code,ouvrage_nom:o.nom,type:t?t.value:'',type_nom:t?t.textContent:'',objet:$('fObj').value.trim(),
     localisation:$('fLoc').value.trim(),date_souhaitee:$('fDate').value,remarque:$('fRem').value.trim(),gps:GPS,fait_le:new Date().toISOString(),nb_photos:PHOTOS.length};
   // 1) d'abord gardée dans le téléphone : rien n'est perdu, même si l'envoi échoue
@@ -932,17 +1224,22 @@ async function submitDecl(){
   localStorage.setItem('m_ouv',o.code);PHOTOS=[];
   // 2) puis envoi (tout de suite s'il y a du réseau, sinon dès qu'il revient)
   await flush();
-  TAB='list';render();
+  const it=await tx('file','readonly',s=>s.get(data.id));
+  BAN=it&&it.etat==='envoyee'?{c:'ok',t:'✔ Demande envoyée au bureau.'}:{c:'wait',t:'⏳ Demande enregistrée dans le téléphone : elle partira toute seule dès qu\'il y aura du réseau.'};
+  TAB='list';render();window.scrollTo(0,0);
+  }finally{window._envoi=false;if(go&&document.body.contains(go)){go.disabled=false;go.textContent='Envoyer la demande'}}
 }
-let TOUS=false;
+let TOUS=false,BAN=null;
 const peutVoirTout=()=>!!(REF&&(REF.droits||[]).includes('voir_declarations'));
 async function viewList(q0){
-  const q=q0.filter(x=>x.kind!=='modif'),QM={};
+  const q=q0.filter(x=>x.kind!=='modif'&&x.kind!=='carton'),QM={};
   q0.filter(x=>x.kind==='modif').forEach(x=>{(QM[x.did]=QM[x.did]||[]).push(x)});
   // demandes encore dans le téléphone + demandes déjà au bureau (dernière liste gardée pour l'affichage sans réseau)
   const key='srv'+(TOUS?'_tous':'');
   let srv=await kvGet(key)||[];
-  try{if(navigator.onLine){srv=await api('/api/m/mes-declarations'+(TOUS?'?tous=1':''));await kvSet(key,srv)}}catch(e){}
+  try{if(navigator.onLine){srv=await api('/api/m/mes-declarations'+(TOUS?'?tous=1':''));await kvSet(key,srv);
+    if(!TOUS&&srv.length<300){const ids=new Set(srv.map(d=>d.id)),parti=q.filter(it=>it.etat==='envoyee'&&!ids.has(it.data.id));  // supprimée par le bureau
+      if(parti.length){await tx('file','readwrite',st=>parti.forEach(it=>st.delete(it.id)));q.splice(0,q.length,...q.filter(it=>!parti.includes(it)))}}}}catch(e){}
   const S=Object.fromEntries(srv.map(d=>[d.id,d]));
   const local=new Set(q.map(it=>it.data.id));
   const rows=[...q.map(it=>({it,d:S[it.data.id]?{...it.data,...S[it.data.id]}:it.data,s:S[it.data.id]})),
@@ -963,7 +1260,8 @@ async function viewList(q0){
       ?`<div class="small" style="color:#5b3aa0">✎ Modifiée par ${TOUS&&s.modifie_par!==NOM?esc(s.modifie_par):'vous'} le ${fd(s.modifie_le)}</div>`
       :`<div class="small" style="color:#5b3aa0">✎ Corrigée par le bureau le ${fd(s.modifie_le)}</div>`;
   const n=k=>rows.filter(r=>r.it.etat==='envoyee'&&(r.s||{}).statut===k).length;
-  $('view').innerHTML=`${peutVoirTout()?`<div class="tabs"><button class="${TOUS?'':'on'}" onclick="TOUS=false;render()">Les miennes</button><button class="${TOUS?'on':''}" onclick="TOUS=true;render()">Toutes les demandes</button></div>`:''}
+  const ban=BAN;BAN=null;
+  $('view').innerHTML=`${ban?`<div class="ban ${ban.c}" role="status">${ban.t}</div>`:''}${peutVoirTout()?`<div class="tabs"><button class="${TOUS?'':'on'}" onclick="TOUS=false;render()">Les miennes</button><button class="${TOUS?'on':''}" onclick="TOUS=true;render()">Toutes les demandes</button></div>`:''}
    ${waiting?`<div class="msg warn">${waiting} envoi(s) pas encore arrivé(s) au bureau. Elles partiront toutes seules au retour de la connexion (nouvel essai chaque heure) ou avec « Synchroniser ». Ne désinstallez pas l'app et n'effacez pas les données du navigateur.</div>
 `:''}
    <div class="small" style="margin:0 0 8px">${waiting?waiting+' en attente · ':''}${n('recue')} reçue(s) · ${n('rfi')} RFI créé(s) · ${n('refusee')} refusée(s)${navigator.onLine?'':' · hors ligne : dernier état connu'}</div>
@@ -979,7 +1277,7 @@ let LISTE={},EDIT=null,PH_NEW=null;
 async function modifierDecl(id){
   const r=LISTE[id];if(!r)return;
   const q=await tx('file','readonly',s=>s.getAll())||[];
-  const loc=q.find(x=>x.id===id&&x.kind!=='modif');
+  const loc=q.find(x=>x.id===id&&x.kind!=='modif'&&x.kind!=='carton');
   const mod=q.filter(x=>x.kind==='modif'&&x.did===id&&x.etat!=='echec').pop();
   if(PH_NEW===null)PH_NEW=PHOTOS;  // garde les photos d'une nouvelle demande en cours de saisie
   if(loc&&loc.etat!=='envoyee'){EDIT={mode:'local',id,d:{...loc.data},srvPh:[],suppr:new Set()};PHOTOS=(loc.photos||[]).slice()}
@@ -998,14 +1296,14 @@ function viewEdit(){
    ${E.mode==='local'?'<div class="small">Pas encore envoyée : elle partira avec vos corrections.</div>'
      :E.statut==='refusee'?`<div class="msg warn">Cette demande a été refusée${E.motif?' : '+esc(E.motif):''}.<br>Après votre modification, elle repartira au bureau pour validation.</div>`
      :'<div class="small">Déjà reçue par le bureau : votre modification lui sera envoyée (même sans réseau, dès qu\'il revient).</div>'}
-   <label>Ouvrage</label><select id="fOuv" onchange="fillTypes()">${opts.map(o=>`<option value="${esc(o.code)}" ${o.code===d.ouvrage?'selected':''}>${esc(o.code)} — ${esc(o.nom)}</option>`).join('')}</select>
-   <label>Type de travail</label><select id="fType"></select>
-   <label>Localisation (sous-champ, lignes, axe, zone…)</label><input id="fLoc">
-   <label>Objet de la demande d'inspection</label><textarea id="fObj" data-edit="1"></textarea>
-   <label>Date souhaitée de l'inspection</label><input id="fDate" type="date">
-   <label>Remarque (facultatif)</label><textarea id="fRem" style="min-height:60px"></textarea>
-   <label>Photos</label>${E.srvPh.length?`<div class="small">Photos déjà au bureau (touchez × pour la retirer) :</div><div class="ph" id="srvPh"></div>`:''}
-   <input id="fPh" type="file" accept="image/*" capture="environment" multiple onchange="addPhotos(this)" style="margin-top:8px">
+   <label for="fOuv">Ouvrage <span class="req">*</span></label><select id="fOuv" onchange="fillTypes()">${opts.map(o=>`<option value="${esc(o.code)}" ${o.code===d.ouvrage?'selected':''}>${esc(o.code)} — ${esc(o.nom)}</option>`).join('')}</select>
+   <label for="fType">Type de travail <span class="req">*</span></label><select id="fType"></select>
+   <label for="fLoc">Localisation (sous-champ, lignes, axe, zone…)</label><input id="fLoc">
+   <label for="fObj">Objet de la demande d'inspection <span class="req">*</span></label><textarea id="fObj" data-edit="1"></textarea>
+   <label>Date de la déclaration</label><div class="datev" id="fDateTxt"></div><input id="fDate" type="hidden">
+   <label for="fRem">Remarque (facultatif)</label><textarea id="fRem" style="min-height:60px"></textarea>
+   <label>Photos</label>${E.srvPh.length?`<div class="small">Photos déjà au bureau (touchez « Retirer » pour l'enlever) :</div><div class="ph" id="srvPh"></div>`:''}
+   <div style="margin-top:8px">${phPick()}</div>
    <div class="ph" id="phs"></div>
    <button class="btn" id="go" onclick="saveEdit()">Enregistrer la modification</button>
    <button class="btn sec" onclick="finEdit()">Annuler</button><div id="fMsg"></div></div>`;
@@ -1014,13 +1312,14 @@ function viewEdit(){
   if(d.type&&![...ft.options].some(o=>o.value===d.type))ft.insertAdjacentHTML('afterbegin',`<option value="${esc(d.type)}">${esc(d.type_nom||d.type)}</option>`);
   ft.value=d.type||'autre';
   $('fLoc').value=d.localisation||'';$('fObj').value=d.objet||'';$('fDate').value=d.date_souhaitee||'';$('fRem').value=d.remarque||'';
-  showPhotos();showSrvPh();
+  $('fDateTxt').textContent='Date : '+(frDate(d.date_souhaitee)||'—')+' (ne peut pas être changée)';
+  showPhotos();showSrvPh();champsVivants();
 }
 const SRV_IMG={};
 async function showSrvPh(){
   const b=$('srvPh');if(!b||!EDIT)return;const E=EDIT;
   b.innerHTML=E.srvPh.map(n=>`<div style="${E.suppr.has(n)?'opacity:.35':''}"><img data-n="${esc(n)}" alt="${esc(n)}" style="background:#e8edf5">
-    <button onclick="togglePh('${esc(n)}')" title="${E.suppr.has(n)?'Garder':'Retirer'}">${E.suppr.has(n)?'↺':'×'}</button></div>`).join('');
+    <button onclick="togglePh('${esc(n)}')" aria-label="${E.suppr.has(n)?'Garder':'Retirer'} la photo">${E.suppr.has(n)?'↺ Garder':'✕ Retirer'}</button></div>`).join('');
   for(const img of b.querySelectorAll('img')){const n=img.dataset.n,k=E.id+'/'+n;
     if(!SRV_IMG[k]&&navigator.onLine)try{const r=await fetch('/api/m/photo/'+encodeURIComponent(E.id)+'/'+n,{headers:{'X-Jeton':JETON}});if(r.ok)SRV_IMG[k]=URL.createObjectURL(await r.blob())}catch(e){}
     if(SRV_IMG[k])img.src=SRV_IMG[k]}
@@ -1029,15 +1328,17 @@ function togglePh(n){if(!EDIT)return;EDIT.suppr.has(n)?EDIT.suppr.delete(n):EDIT
 async function saveEdit(){
   const E=EDIT;if(!E)return;
   const O=(REF&&REF.ouvrages)||[],code=$('fOuv').value,o=O.find(x=>x.code===code),t=$('fType').selectedOptions[0];
-  if(!$('fObj').value.trim()){$('fMsg').innerHTML='<div class="msg err">Écrivez l\'objet de la demande.</div>';return}
-  if(E.srvPh.length-E.suppr.size+PHOTOS.length>20){$('fMsg').innerHTML='<div class="msg err">20 photos au maximum.</div>';return}
+  if(!code)return fErr('fOuv','Choisissez l\'ouvrage.');
+  if(!$('fType').value)return fErr('fType','Choisissez le type de travail.');
+  if(!$('fObj').value.trim())return fErr('fObj','Écrivez l\'objet de la demande.');
+  if(E.srvPh.length-E.suppr.size+PHOTOS.length>PH_TOT)return fErr('fPhW',PH_TOT+' photos au maximum : retirez-en quelques-unes.');
   const champs={ouvrage:code,ouvrage_nom:o?o.nom:E.d.ouvrage_nom,type:t?t.value:'',type_nom:t?t.textContent:'',objet:$('fObj').value.trim(),
-    localisation:$('fLoc').value.trim(),date_souhaitee:$('fDate').value,remarque:$('fRem').value.trim()};
+    localisation:$('fLoc').value.trim(),date_souhaitee:E.d.date_souhaitee||'',remarque:$('fRem').value.trim()};
   $('go').disabled=true;
   if(E.mode==='local'){
     const it=await tx('file','readonly',s=>s.get(E.id));
     if(it&&it.etat!=='envoyee'){Object.assign(it.data,champs,{nb_photos:PHOTOS.length});it.photos=PHOTOS.slice();delete it.erreur;
-      await tx('file','readwrite',s=>s.put(it));await flush();finEdit();return}
+      await tx('file','readwrite',s=>s.put(it));await flush();BAN={c:'ok',t:'✔ Modification enregistrée.'};finEdit();return}
     // partie au bureau pendant la saisie : on envoie les corrections comme modification
     alert('La demande vient d\'arriver au bureau : vos corrections lui sont envoyées comme modification.');
     PHOTOS=PHOTOS.slice((it&&it.nb_photos)||0);
@@ -1046,18 +1347,27 @@ async function saveEdit(){
   if(E.old)await tx('file','readwrite',s=>s.delete(E.old));
   await tx('file','readwrite',s=>s.put({id:'mod-'+mid,kind:'modif',did:E.id,etat:'attente',fait_le:new Date().toISOString(),
     data:{...champs,mid,photos_suppr:[...E.suppr]},photos:PHOTOS.slice()}));
-  await flush();finEdit();
+  await flush();const m=await tx('file','readonly',s=>s.get('mod-'+mid));
+  BAN=m&&m.etat==='echec'?null:m?{c:'wait',t:'⏳ Modification enregistrée : elle partira au bureau dès qu\'il y aura du réseau.'}:{c:'ok',t:'✔ Modification envoyée au bureau.'};finEdit();
 }
 // ---------- contrôle des panneaux installés : scan des numéros de série
 const canScan=()=>!REF||(REF.droits||[]).includes('scan_panneaux');
 const canDecl=()=>!REF||(REF.droits||[]).includes('app_chantier');
-let PSC=+localStorage.getItem('p_sc')||1,PQ=localStorage.getItem('p_q')||'A',SCAN=null,LAST={t:'',at:0};
+let PSC=localStorage.getItem('p_sc')!==null?+localStorage.getItem('p_sc'):1,PQ=localStorage.getItem('p_q')||'A',SCAN=null,LAST={t:'',at:0};
+// lieux hors champ PV : sous-champ 0 + code
+const HC={QUARANTAINE:'Zone de quarantaine',STOCKAGE:'Zone de stockage'};
+const zl=(sc,q)=>+sc===0?(HC[q]||q):sc+' '+q;
+function setLieu(){const v=$('pLieu').value;if(v==='champ'){PSC=PSC||1;if(!PSC||HC[PQ]){PSC=+localStorage.getItem('p_sc_champ')||1;PQ=localStorage.getItem('p_q_champ')||'A'}}else{if(PSC){localStorage.setItem('p_sc_champ',PSC);localStorage.setItem('p_q_champ',PQ)}PSC=0;PQ=v}
+  localStorage.setItem('p_sc',PSC);localStorage.setItem('p_q',PQ);viewPan()}
+let PL=localStorage.getItem('p_liste')||'';  // nom de la liste en cours (donné par l'ingénieur)
+function setListe(){PL=$('pList').value.replace(/\s+/g,' ').trim().slice(0,80);localStorage.setItem('p_liste',PL);const b=$('pListOk');if(b)b.textContent=PL?'✔ Les prochains scans iront dans « '+PL+' »':'Sans nom : les scans sont regroupés par envoi.'}
 const scansAll=async()=>(await tx('scans','readonly',s=>s.getAll()))||[];
 let _ss=null;function sendSoon(){clearTimeout(_ss);_ss=setTimeout(flush,3000)}
 function setZone(){PSC=+$('pSc').value;PQ=$('pQ').value;localStorage.setItem('p_sc',PSC);localStorage.setItem('p_q',PQ);viewPan()}
 async function viewPan(){
   const C=(REF&&REF.champ)||{sous_champs:36,quarts:['A','B','C','D']};
-  if(!C.quarts.includes(PQ))PQ=C.quarts[0];
+  if(PSC&&!C.quarts.includes(PQ))PQ=C.quarts[0];
+  if(!PSC&&!HC[PQ]){PSC=1;PQ=C.quarts[0]}
   const all=await scansAll();
   const zone=all.filter(x=>x.sc===PSC&&x.quart===PQ&&x.etat!=='suppr').sort((a,b)=>b.scanne_le.localeCompare(a.scanne_le));
   const att=all.filter(x=>x.etat==='attente'||x.etat==='suppr').length;
@@ -1071,55 +1381,199 @@ async function viewPan(){
   const fh=s=>{const d=new Date(s);return (d.toDateString()===auj?"aujourd'hui":'le '+d.toLocaleDateString('fr-FR'))+' à '+d.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})};
   const rapTxt=r=>r?`📨 Dernier rapport reçu par le bureau ${fh(r.recu)} : <b>${r.n}</b> panneau(x)${r.vu_bureau?' · ✔ téléchargé par le bureau':''}`:'Aucun rapport encore reçu par le bureau.';
   $('view').innerHTML=`<div class="card">
-   <div style="display:flex;gap:10px"><div style="flex:1"><label>Sous-champ</label><select id="pSc" onchange="setZone()">${Array.from({length:C.sous_champs},(_,i)=>`<option ${i+1===PSC?'selected':''}>${i+1}</option>`).join('')}</select></div>
-   <div style="flex:1"><label>Sous-sous-champ</label><select id="pQ" onchange="setZone()">${C.quarts.map(q=>`<option ${q===PQ?'selected':''}>${q}</option>`).join('')}</select></div></div>
-   <button class="btn" onclick="startScan()">📷 Scanner les panneaux de ${PSC} ${PQ}</button>
+   <label style="margin-top:0">Lieu</label><select id="pLieu" onchange="setLieu()"><option value="champ" ${PSC?'selected':''}>Champ PV (sous-champ / sous-sous-champ)</option>
+    ${Object.entries(HC).map(([k,l])=>`<option value="${k}" ${!PSC&&PQ===k?'selected':''}>${l}</option>`).join('')}</select>
+   ${PSC?`<div style="display:flex;gap:10px"><div style="flex:1"><label>Sous-champ</label><select id="pSc" onchange="setZone()">${Array.from({length:C.sous_champs},(_,i)=>`<option ${i+1===PSC?'selected':''}>${i+1}</option>`).join('')}</select></div>
+   <div style="flex:1"><label>Sous-sous-champ</label><select id="pQ" onchange="setZone()">${C.quarts.map(q=>`<option ${q===PQ?'selected':''}>${q}</option>`).join('')}</select></div></div>`:''}
+   <label>Nom de la liste</label><input id="pList" maxlength="80" placeholder="ex. ${PSC?'SC '+PSC+' '+PQ+' – lignes 1 à 5':esc(zl(PSC,PQ))+' – livraison du jour'}" value="${esc(PL)}" onchange="setListe()" onblur="setListe()">
+   <div class="small" id="pListOk">${PL?'✔ Les prochains scans iront dans « '+esc(PL)+' »':'Sans nom : les scans sont regroupés par envoi.'}</div>
+   <button class="btn" onclick="setListe();startScan()">📷 Scanner les panneaux${PSC?' de '+PSC+' '+PQ:' – '+esc(zl(PSC,PQ))}</button>
    <div style="display:flex;gap:8px;margin-top:10px"><input id="pMan" placeholder="ou taper le n° de série" autocapitalize="characters" autocomplete="off" onkeydown="if(event.key==='Enter')addManual()">
    <button class="btn sec" style="width:auto;margin:0" onclick="addManual()">Ajouter</button></div><div id="pMsg"></div></div>
+   <div class="card"><button class="btn sec" style="margin:0" onclick="viewCarton()">📦 Carton abîmé (non ouvert)</button>
+    <div class="small" style="margin-top:6px">Carton livré abîmé que vous n'ouvrez pas : déclarez-le avec votre estimation du nombre de panneaux abîmés.</div>
+    <div id="ctMine"></div></div>
    <div class="card"><b>Mes scans</b>
     <div class="kp"><div><b>${nAuj}</b><span>aujourd'hui</span></div><div><b>${mine.length}</b><span>sur ce téléphone</span></div>
      <div><b style="color:${nAtt?'var(--warn)':'inherit'}">${nAtt}</b><span>en attente</span></div><div><b style="color:var(--ok)">${nRecu}</b><span>reçus au bureau</span></div></div>
     <div class="small" id="pMoi"></div><div class="small" id="pRap" style="margin-top:4px">${rapTxt(rap)}</div></div>
    ${att?`<div class="msg warn">${att} scan(s) pas encore arrivé(s) au bureau : ils partiront tout seuls au retour de la connexion (nouvel essai chaque heure) ou avec « Synchroniser ». N'effacez pas les données du navigateur.</div>`:''}
-   <div class="card"><div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><b>${zone.length} panneau(x) scanné(s) en ${PSC} ${PQ}</b><span class="small" id="pSrv"></span></div>
+   <div class="card"><div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><b>${zone.length} panneau(x) scanné(s) ${PSC?'en '+PSC+' '+PQ:'– '+esc(zl(PSC,PQ))}</b><span class="small" id="pSrv"></span></div>
    ${zone.map(x=>`<div class="it" style="display:flex;gap:10px;align-items:center"><div style="flex:1;min-width:0">
      <div class="mono" style="font-weight:600;word-break:break-all">${esc(x.serie)}</div>
-     <div class="small">${fdt(x.scanne_le)} · ${st(x)}${x.doublon?` · <span style="color:var(--err)">⚠ ${esc(x.doublon)}</span>`:''}</div></div>
-     <button class="del" onclick="delScan('${x.id}')" aria-label="Supprimer">🗑</button></div>`).join('')||'<span class="small">Aucun panneau scanné dans cette zone.</span>'}</div>`;
-  if(navigator.onLine)api('/api/m/panneaux/zone?sc='+PSC+'&quart='+encodeURIComponent(PQ)).then(j=>{if($('pSrv'))$('pSrv').textContent=`au bureau : ${j.total} (tous ingénieurs)`;
+     <div class="small">${x.liste?'📋 '+esc(x.liste)+' · ':''}${fdt(x.scanne_le)} · ${st(x)}${x.doublon?` · <span style="color:var(--err)">⚠ ${esc(x.doublon)}</span>`:''}</div></div>
+     <button class="del" style="background:#e8f0fd;color:#1f4f9a" onclick="viewEditScan('${x.id}')" aria-label="Modifier">✏️</button><button class="del" onclick="delScan('${x.id}')" aria-label="Supprimer">🗑</button></div>`).join('')||'<span class="small">Aucun panneau scanné dans cette zone.</span>'}</div>`;
+  if(navigator.onLine)api('/api/m/panneaux/zone?sc='+PSC+'&quart='+encodeURIComponent(PQ)).then(j=>{if(j.format)localStorage.setItem('p_format',JSON.stringify(j.format));if($('pSrv'))$('pSrv').textContent=`au bureau : ${j.total} (tous ingénieurs)`;
     if(j.moi&&$('pMoi'))$('pMoi').textContent=`Reçus au bureau à votre nom : ${j.moi.total} panneau(x), dont ${j.moi.aujourdhui} aujourd'hui (tous vos téléphones).`;
     if(j.dernier_rapport){kvSet('pan_rapport',j.dernier_rapport);if($('pRap'))$('pRap').innerHTML=rapTxt(j.dernier_rapport)}}).catch(()=>{});
   if(!GPS)getGps();
+  mesCartons();
 }
+// ---------- carton de panneaux abîmé, non ouvert : estimation du nombre de panneaux abîmés
+const PARTS=[['Un coin',0.1],['Un côté',0.25],['La moitié',0.5],['Presque tout',0.75],['Tout le carton',1]];
+const DEGATS=['Carton écrasé','Carton déchiré / percé','Coin enfoncé (choc)','Carton mouillé','Cerclage cassé','Palette cassée','Bruit de verre cassé'];
+let CT=null;
+async function viewCarton(id){
+  const it=id?((await tx('file','readonly',s=>s.getAll()))||[]).find(x=>x.id===id):null;if(id&&!it)return viewPan();
+  const envoye=!!it&&it.etat==='envoyee';  // déjà au bureau : ses photos y restent, on peut en ajouter
+  CT={par:it?(it.data.par_carton||0):(+localStorage.getItem('p_par')||36),part:'',est:'',deg:new Set(),ph:[],pk:[],edit:it,
+      dejaPh:envoye?(it.nb_photos||0):(it&&it.nb_old)||0,dejaPk:envoye?(+it.data.packing||0):(it&&it.pk_old)||0};
+  if(it&&!envoye){CT.ph=(it.photos||[]).slice();CT.pk=[].concat(it.packing||[])}
+  window.scrollTo(0,0);
+  $('view').innerHTML=`<div class="card"><h3 style="margin-top:0">📦 ${it?'✏ Modifier le carton abîmé':'Carton abîmé non ouvert'}</h3>
+   ${it?zoneHtml(it.data.sc,it.data.quart):`<div class="small">Zone : <b>${esc(zl(PSC,PQ))}</b> (changez-la dans l'onglet panneaux si besoin)</div>`}
+   <label>Code-barres de la packing list</label>
+   <div style="display:flex;gap:8px"><input id="cNum" autocapitalize="characters" autocomplete="off" placeholder="scanner ou taper le code">
+    <button type="button" class="btn" style="width:auto;margin:0;white-space:nowrap" onclick="startScan('carton')">📷 Scanner</button></div>
+   <div class="small" id="cNumOk"></div>
+   <label>Photos de la packing list <span id="nPk"></span></label>${CT.dejaPk?`<div class="small">📄 ${CT.dejaPk} photo(s) déjà au bureau (gardées). Ajoutez-en si besoin :</div>`:''}${phBtns('pk')}
+   <div class="ph" id="cPk"></div>
+   <label>Panneaux dans un carton plein</label><input id="cPar" type="number" inputmode="numeric" min="1" max="1000" value="${CT.par}" oninput="ctPar()">
+   <label>Quelle partie du carton est touchée ?</label>
+   <div class="chips">${PARTS.map(([l,k],i)=>`<button type="button" class="chip" data-i="${i}" onclick="ctPart(${i})">${l}<small>≈ ${Math.round(k*100)} %</small></button>`).join('')}</div>
+   <label>Panneaux abîmés (votre estimation)</label>
+   <div style="display:flex;gap:8px;align-items:center"><button type="button" class="btn sec pm" onclick="ctAdd(-1)">−</button>
+    <input id="cEst" type="number" inputmode="numeric" min="0" max="1000" style="text-align:center;font-size:20px;font-weight:700" placeholder="?" oninput="ctAide()">
+    <button type="button" class="btn sec pm" onclick="ctAdd(1)">+</button></div>
+   <div class="small" id="cAide">Choisissez la partie touchée : l'estimation est calculée, vous pouvez la corriger avec − et +.</div>
+   <label>Ce que vous voyez (plusieurs choix possibles)</label>
+   <div class="chips">${DEGATS.map((d,i)=>`<button type="button" class="chip" data-d="${i}" onclick="ctDeg(${i})">${d}</button>`).join('')}</div>
+   <label>Remarque (facultatif)</label><textarea id="cRem" style="min-height:60px" placeholder="ex. carton tombé du camion au déchargement"></textarea>
+   <label>Photos des dommages remarqués <span id="nPh"></span></label>${CT.dejaPh?`<div class="small">📷 ${CT.dejaPh} photo(s) déjà au bureau (gardées). Ajoutez-en si besoin :</div>`:''}${phBtns('ph')}
+   <div class="ph" id="cPhs"></div>
+   <button class="btn" id="cGo" onclick="ctEnvoyer()">${it?'Enregistrer la modification':'Envoyer la déclaration'}</button>
+   <button class="btn sec" onclick="CT=null;viewPan()">Annuler</button><div id="cMsg"></div></div>`;
+  if(it){const d=it.data;ctCode(d.carton||'');$('cPar').value=d.par_carton||'';$('cRem').value=d.remarque||'';
+    const pi=PARTS.findIndex(p=>p[0]===d.part);if(pi>=0){CT.part=pi;document.querySelectorAll('.chip[data-i]').forEach(b=>b.classList.toggle('on',+b.dataset.i===pi))}
+    $('cEst').value=d.estimation;ctAide();
+    String(d.degats||'').split(', ').forEach(x=>{const i=DEGATS.indexOf(x);if(i>=0)ctDeg(i)});
+    ctShowPh('pk');ctShowPh('ph')}
+  if(!GPS)getGps();
+}
+// photos : un appui = une photo ajoutée (appareil photo) ; « Galerie » pour en choisir plusieurs déjà prises
+const PH_MAX={pk:5,ph:10};
+function phBtns(k){return `<div style="display:flex;gap:8px">
+   <label class="btn" style="margin:0;flex:2;text-align:center;color:#fff">📷 Prendre une photo<input type="file" accept="image/*" capture="environment" hidden onchange="ctAddPh('${k}',this)"></label>
+   <label class="btn sec" style="margin:0;flex:1;text-align:center">🖼 Galerie<input type="file" accept="image/*" multiple hidden onchange="ctAddPh('${k}',this)"></label></div>`}
+async function ctAddPh(k,inp){const L=CT[k];for(const f of inp.files){if(L.length>=PH_MAX[k])break;try{L.push(await shrink(f))}catch(e){}}inp.value='';ctShowPh(k)}
+function ctShowPh(k){const el=$(k==='pk'?'cPk':'cPhs');if(!el)return;
+  el.innerHTML=CT[k].map((b,i)=>`<div><img src="${URL.createObjectURL(b)}"><button onclick="CT.${k}.splice(${i},1);ctShowPh('${k}')" aria-label="Retirer la photo ${i+1}">✕ Retirer</button></div>`).join('');
+  const n=$(k==='pk'?'nPk':'nPh');if(n)n.textContent=CT[k].length?'('+CT[k].length+'/'+PH_MAX[k]+')':''}
+function ctCode(t){const v=String(t||'').replace(/[\r\n\t]+/g,' ').replace(/[^\x20-\x7e]/g,'').trim().slice(0,80);
+  if($('cNum'))$('cNum').value=v;if($('cNumOk'))$('cNumOk').innerHTML=v?'✔ Code lu : <b>'+esc(v)+'</b>':''}
+function ctPar(){CT.par=Math.max(0,parseInt($('cPar').value)||0);if(CT.par)localStorage.setItem('p_par',CT.par);if(CT.part!=='')ctPart(CT.part);else ctAide()}
+function ctPart(i){CT.part=i;document.querySelectorAll('.chip[data-i]').forEach(b=>b.classList.toggle('on',+b.dataset.i===i));
+  $('cEst').value=CT.par?Math.max(1,Math.round(CT.par*PARTS[i][1])):'';ctAide()}
+function ctAdd(k){const v=Math.max(0,(parseInt($('cEst').value)||0)+k);$('cEst').value=CT.par?Math.min(v,CT.par):v;ctAide()}
+function ctAide(){const v=parseInt($('cEst').value);const el=$('cAide');if(!el)return;
+  if(isNaN(v)){el.textContent='Choisissez la partie touchée : l\'estimation est calculée, vous pouvez la corriger avec − et +.';return}
+  el.innerHTML=CT.par?`<b>${v}</b> panneau(x) abîmé(s) sur ${CT.par} (${Math.round(v/CT.par*100)} %) · <b>${Math.max(0,CT.par-v)}</b> probablement bon(s)`+(v>CT.par?' <span style="color:var(--err)">: plus que le carton !</span>':''):`<b>${v}</b> panneau(x) abîmé(s)`}
+function ctDeg(i){const d=DEGATS[i];CT.deg.has(d)?CT.deg.delete(d):CT.deg.add(d);document.querySelector(`.chip[data-d="${i}"]`).classList.toggle('on',CT.deg.has(d))}
+async function ctEnvoyer(){
+  const est=parseInt($('cEst').value);
+  if(isNaN(est)){$('cMsg').innerHTML='<div class="msg err">Donnez votre estimation du nombre de panneaux abîmés.</div>';return}
+  if(CT.par&&est>CT.par){$('cMsg').innerHTML='<div class="msg err">L\'estimation dépasse le nombre de panneaux du carton.</div>';return}
+  if(!$('cNum').value.trim()&&!confirm('Pas de code de packing list. Envoyer quand même ?'))return;
+  if(!CT.pk.length&&!CT.dejaPk&&!confirm('Pas de photo de la packing list. Envoyer quand même ?'))return;
+  if(!CT.ph.length&&!CT.dejaPh&&!confirm('Pas de photo des dommages. Envoyer quand même ?'))return;
+  const E=CT.edit,z=E?zoneLue():{sc:PSC,quart:PQ};
+  const data={id:E?E.id:uuid(),sc:z.sc,quart:z.quart,carton:$('cNum').value.trim(),par_carton:CT.par,estimation:est,
+    part:CT.part!==''?PARTS[CT.part][0]:'',degats:[...CT.deg].join(', '),remarque:$('cRem').value.trim(),gps:E?E.data.gps:GPS,
+    fait_le:E?E.data.fait_le:new Date().toISOString(),packing:CT.dejaPk+CT.pk.length};
+  // déjà au bureau : envoyé comme modification (nouvelle à chaque fois) ; pas encore parti : remplacé tel quel
+  if(E&&(E.etat==='envoyee'||E.data.modif))data.modif=E.etat==='envoyee'?new Date().toISOString():E.data.modif;
+  await tx('file','readwrite',s=>s.put({id:data.id,kind:'carton',data,photos:CT.ph.slice(),packing:CT.pk.slice(),etat:'attente',nb_old:CT.dejaPh,pk_old:CT.dejaPk}));
+  CT=null;await viewPan();
+  if($('pMsg'))$('pMsg').innerHTML=`<div class="msg ok">✔ Carton ${E?'modifié':'enregistré'} (${est} panneau(x) abîmé(s) estimé(s)). ${E?'La modification part':'Il part'} au bureau dès qu'il y a du réseau.</div>`;
+  flush();syncTxt()}
+async function mesCartons(){const el=$('ctMine');if(!el)return;
+  const L=((await tx('file','readonly',s=>s.getAll()))||[]).filter(x=>x.kind==='carton').sort((a,b)=>b.data.fait_le.localeCompare(a.data.fait_le)).slice(0,10);
+  el.innerHTML=L.length?'<div style="margin-top:8px">'+L.map(x=>`<div class="it" style="display:flex;gap:10px;align-items:center"><div style="flex:1;min-width:0"><b>${x.data.estimation}</b> panneau(x) abîmé(s) · ${esc(zl(x.data.sc,x.data.quart))}${x.data.carton?' · packing list '+esc(x.data.carton):''}${x.data.packing?' · 📄 '+x.data.packing:''}
+    <div class="small">${new Date(x.data.fait_le).toLocaleString('fr-FR',{dateStyle:'short',timeStyle:'short'})} · ${x.etat==='envoyee'?'✔ reçu au bureau':x.etat==='echec'?'<span style="color:var(--err)">refusé : '+esc(x.erreur||'')+'</span>':'⏳ en attente d\'envoi'}${x.data.modif?' · ✏ modifié':''}</div></div><button class="del" style="background:#e8f0fd;color:#1f4f9a" onclick="viewCarton('${x.id}')" aria-label="Modifier">✏️</button></div>`).join('')+'</div>':''}
+// forme d'un n° de série : lettres -> A, chiffres -> 9 ; la référence vient du bureau (forme des panneaux déjà reçus),
+// sinon de la forme la plus fréquente sur ce téléphone
+const forme=s=>String(s).replace(/[A-Za-z]/g,'A').replace(/[0-9]/g,'9');
+async function formatRef(){
+  try{const f=JSON.parse(localStorage.getItem('p_format')||'null');if(f&&f.forme)return f}catch(e){}
+  const c={};(await scansAll()).filter(x=>x.etat!=='suppr'&&/^[A-Za-z0-9]+$/.test(x.serie)).forEach(x=>{const f=forme(x.serie);c[f]=(c[f]||0)+1});
+  const L=Object.entries(c).sort((a,b)=>b[1]-a[1]),tot=L.reduce((a,x)=>a+x[1],0);
+  if(L.length&&L[0][1]>=5&&L[0][1]>=0.8*tot){const f=L[0][0];return {forme:f,n:f.length,lettres:(f.match(/A/g)||[]).length,chiffres:(f.match(/9/g)||[]).length}}
+  return null}
+async function codeIncoherent(serie){
+  if(!serie)return 'Code manquant : rien n\'a été lu';
+  if(!/^[A-Za-z0-9]+$/.test(serie))return 'Code illisible : « '+serie+' » (caractères anormaux). Rescannez le panneau.';
+  const r=await formatRef();if(!r)return '';
+  const f=forme(serie);
+  if(f!==r.forme)return 'Code incohérent : « '+serie+' » a '+serie.length+' caractères ('+(f.match(/A/g)||[]).length+' lettres, '+(f.match(/9/g)||[]).length+' chiffres) au lieu de '+r.n+' ('+r.lettres+' lettres + '+r.chiffres+' chiffres). Rescannez le panneau.';
+  return ''}
 async function addScan(raw){
   const serie=String(raw||'').replace(/[\r\n\t]+/g,' ').replace(/[^\x20-\x7e]/g,'').trim();
+  const inc=await codeIncoherent(serie);if(inc)return {err:inc};
   if(serie.length<3||serie.length>80)return {err:'Code illisible : '+serie};
   const d=(await scansAll()).find(x=>x.serie===serie&&x.etat!=='suppr');
   if(d)return {dup:d};
-  const rec={id:uuid(),serie,sc:PSC,quart:PQ,scanne_le:new Date().toISOString(),etat:'attente',gps:GPS};
+  const rec={id:uuid(),serie,sc:PSC,quart:PQ,scanne_le:new Date().toISOString(),etat:'attente',gps:GPS,liste:PL};
   await tx('scans','readwrite',s=>s.put(rec));
   sendSoon();return {ok:rec};
 }
 async function addManual(){const r=await addScan($('pMan').value);
   if(r.ok){beep(true);await viewPan();$('pMsg').innerHTML=`<div class="msg ok">✔ ${esc(r.ok.serie)} ajouté.</div>`;$('pMan').focus()}
-  else $('pMsg').innerHTML=`<div class="msg err">${r.dup?`Déjà scanné : ${esc(r.dup.serie)} (zone ${r.dup.sc} ${esc(r.dup.quart)})`:esc(r.err)}</div>`}
+  else $('pMsg').innerHTML=`<div class="msg err">${r.dup?`Déjà scanné : ${esc(r.dup.serie)} (${esc(zl(r.dup.sc,r.dup.quart))})`:esc(r.err)}</div>`}
+// ---------- modification d'un panneau ou d'un carton (même déjà reçu au bureau)
+function zoneHtml(sc,q){const C=(REF&&REF.champ)||{sous_champs:36,quarts:['A','B','C','D']};
+  return `<label>Lieu</label><select id="eLieu" onchange="$('eZc').style.display=this.value==='champ'?'flex':'none'"><option value="champ" ${sc?'selected':''}>Champ PV (sous-champ / sous-sous-champ)</option>${Object.entries(HC).map(([k,l])=>`<option value="${k}" ${!sc&&q===k?'selected':''}>${l}</option>`).join('')}</select>
+   <div id="eZc" style="display:${sc?'flex':'none'};gap:10px"><div style="flex:1"><label>Sous-champ</label><select id="eSc">${Array.from({length:C.sous_champs},(_,i)=>`<option ${i+1===+sc?'selected':''}>${i+1}</option>`).join('')}</select></div>
+   <div style="flex:1"><label>Sous-sous-champ</label><select id="eQ">${C.quarts.map(x=>`<option ${x===q?'selected':''}>${x}</option>`).join('')}</select></div></div>`}
+function zoneLue(){const v=$('eLieu').value;return v==='champ'?{sc:+$('eSc').value,quart:$('eQ').value}:{sc:0,quart:v}}
+let ES=null;
+async function viewEditScan(id){const x=(await scansAll()).find(s=>s.id===id);if(!x)return;ES=x;window.scrollTo(0,0);
+  $('view').innerHTML=`<div class="card"><h3 style="margin-top:0">✏ Modifier le panneau</h3>
+   <label>N° de série</label><div style="display:flex;gap:8px"><input id="cNum" class="mono" autocapitalize="characters" autocomplete="off" value="${esc(x.serie)}">
+    <button type="button" class="btn" style="width:auto;margin:0;white-space:nowrap" onclick="startScan('carton')">📷 Rescanner</button></div><div class="small" id="cNumOk"></div>
+   ${zoneHtml(x.sc,x.quart)}
+   <label>Nom de la liste</label><input id="eListe" maxlength="80" value="${esc(x.liste||'')}">
+   <div class="small" style="margin-top:8px">${x.etat==='envoye'?'Déjà reçu au bureau : la modification y sera envoyée.':'Pas encore envoyé : il partira avec la modification.'}</div>
+   <button class="btn" onclick="saveScan()">Enregistrer</button><button class="btn sec" onclick="ES=null;viewPan()">Annuler</button><div id="eMsg"></div></div>`}
+async function saveScan(){const x=ES;if(!x)return;
+  const err=m=>{$('eMsg').innerHTML=`<div class="msg err">${esc(m)}</div>`};
+  const serie=String($('cNum').value||'').replace(/[\r\n\t]+/g,' ').replace(/[^\x20-\x7e]/g,'').trim();
+  const z=zoneLue(),liste=$('eListe').value.replace(/\s+/g,' ').trim().slice(0,80),ch={};
+  if(serie!==x.serie){const inc=await codeIncoherent(serie);if(inc)return err(inc);
+    const d=(await scansAll()).find(s=>s.serie===serie&&s.etat!=='suppr'&&s.id!==x.id);if(d)return err('Déjà scanné : '+serie+' ('+zl(d.sc,d.quart)+')');ch.serie=1}
+  if(z.sc!==x.sc||z.quart!==x.quart)ch.sc=1;
+  if(liste!==(x.liste||''))ch.liste=1;
+  if(!Object.keys(ch).length){ES=null;return viewPan()}
+  const cur=(await scansAll()).find(s=>s.id===x.id);if(!cur||cur.etat==='suppr'){ES=null;return viewPan()}
+  const recu=cur.etat!=='attente'||cur.modif;  // déjà au bureau (ou refusé) : on envoie ce qui a changé
+  Object.assign(cur,{serie,sc:z.sc,quart:z.quart,liste,etat:'attente'});delete cur.refus;delete cur.doublon;
+  if(recu)cur.modif={...(cur.modif||{}),...ch};
+  await tx('scans','readwrite',s=>s.put(cur));ES=null;
+  await viewPan();
+  $('pMsg').innerHTML=`<div class="msg ok">✔ ${esc(serie)} modifié${ch.sc?' : déplacé en '+esc(zl(z.sc,z.quart)):''}. La modification part au bureau dès qu'il y a du réseau.</div>`;
+  sendSoon()}
 async function delScan(id){const x=(await scansAll()).find(s=>s.id===id);if(!x)return;
-  if(!confirm(`Supprimer le panneau n° ${x.serie} de la liste ${x.sc} ${x.quart} ?\n\nIl sera aussi retiré au bureau.`))return;
-  x.etat='suppr';await tx('scans','readwrite',s=>s.put(x));sendSoon();viewPan()}
+  if(!confirm(`Supprimer le panneau n° ${x.serie} (${zl(x.sc,x.quart)}) ?\n\nIl sera aussi retiré au bureau.`))return;
+  x.etat='suppr';x.supprime_le=new Date().toISOString();await tx('scans','readwrite',s=>s.put(x));sendSoon();viewPan()}
 let AC=null;
 function beep(ok){try{AC=AC||new (window.AudioContext||window.webkitAudioContext)();const o=AC.createOscillator(),g=AC.createGain();
   o.frequency.value=ok?1760:320;o.connect(g);g.connect(AC.destination);g.gain.value=.12;o.start();o.stop(AC.currentTime+(ok?.1:.35))}catch(e){}
   if(navigator.vibrate)navigator.vibrate(ok?60:[120,80,120])}
 function loadZxing(){return window.ZXing?Promise.resolve():new Promise((ok,ko)=>{const s=document.createElement('script');s.src='/m/zxing.min.js';s.onload=ok;s.onerror=()=>ko(new Error('lecteur de code-barres non chargé'));document.head.appendChild(s)})}
-async function startScan(){
+async function startScan(mode){
   if(SCAN)return;
   const ov=document.createElement('div');ov.id='scan';
+  if(mode==='carton'){  // un seul code : celui de la packing list du carton abîmé
+    ov.innerHTML=`<video playsinline muted autoplay></video><div class="frame"></div><div class="sbar">
+    <div><b>Packing list du carton abîmé</b></div><div id="sLast" class="slast">Visez le code-barres de la packing list</div>
+    <div style="display:flex;gap:8px"><button class="btn sec" id="sTorch" style="display:none;width:auto" onclick="torch()">💡</button><button class="btn" onclick="stopScan(true)">Annuler</button></div></div>`;
+  }else{
   const ZN=(await scansAll()).filter(x=>x.sc===PSC&&x.quart===PQ&&x.etat!=='suppr').length;
   ov.innerHTML=`<video playsinline muted autoplay></video><div class="frame"></div><div class="sbar">
-    <div>Zone <b>${PSC} ${PQ}</b> — <b id="sCnt">0</b> ajouté(s) · <b id="sZone">${ZN}</b> dans la zone</div><div id="sLast" class="slast">Visez le code-barres du panneau</div>
+    <div>Zone <b>${esc(zl(PSC,PQ))}</b> — <b id="sCnt">0</b> ajouté(s) · <b id="sZone">${ZN}</b> dans la zone</div><div id="sLast" class="slast">Visez le code-barres du panneau</div>
     <div style="display:flex;gap:8px"><button class="btn sec" id="sTorch" style="display:none;width:auto" onclick="torch()">💡</button><button class="btn" onclick="stopScan()">Terminer</button></div></div>`;
+  }
   document.body.appendChild(ov);
-  const v=ov.querySelector('video');SCAN={ov,v,n:0,stop:false,torch:false};
+  const v=ov.querySelector('video');SCAN={ov,v,n:0,stop:false,torch:false,mode:mode||''};
   try{
     if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error("caméra non accessible (l'app doit être ouverte en https)");
     const st=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});
@@ -1138,24 +1592,26 @@ async function startScan(){
       SCAN.reader=new ZXing.BrowserMultiFormatReader(hints,150);
       SCAN.reader.decodeFromStream(st,v,res=>{if(res)onCode(res.getText())}).catch(()=>{});
     }
-  }catch(e){stopScan();$('pMsg').innerHTML=`<div class="msg err">Caméra indisponible : ${esc(e.message||e.name)}. Autorisez la caméra pour cette app, ou tapez le n° de série à la main.</div>`}
+  }catch(e){const m=SCAN&&SCAN.mode;stopScan(m==='carton');const el=m==='carton'?$('cNumOk'):$('pMsg');if(el)el.innerHTML=`<div class="msg err">Caméra indisponible : ${esc(e.message||e.name)}. Autorisez la caméra pour cette app, ou tapez ${m==='carton'?'le code':'le n° de série'} à la main.</div>`}
 }
 async function onCode(t){
   t=String(t||'').trim();const now=Date.now();
   if(!SCAN||!t||SCAN.busy)return;
   if(t===LAST.t&&now-LAST.at<3000)return;  // le même code reste devant la caméra : ignoré
-  LAST={t,at:now};SCAN.busy=true;
+  LAST={t,at:now};
+  if(SCAN.mode==='carton'){beep(true);stopScan(true);ctCode(t);return}
+  SCAN.busy=true;
   const r=await addScan(t);if(!SCAN)return;SCAN.busy=false;
   const el=$('sLast'),fr=SCAN.ov.querySelector('.frame');
   if(r.ok){SCAN.n++;$('sCnt').textContent=SCAN.n;$('sZone').textContent=+$('sZone').textContent+1;beep(true);el.className='slast ok';el.textContent='✔ '+r.ok.serie}
-  else{beep(false);el.className='slast ko';el.textContent=r.dup?`⚠ Déjà scanné : ${r.dup.serie} (zone ${r.dup.sc} ${r.dup.quart})`:r.err}
+  else{beep(false);el.className='slast ko';el.textContent=r.dup?`⚠ Déjà scanné : ${r.dup.serie} (${zl(r.dup.sc,r.dup.quart)})`:r.err}
   fr.className='frame '+(r.ok?'ok':'ko');setTimeout(()=>{if(SCAN)fr.className='frame'},600);
 }
 async function torch(){if(!SCAN||!SCAN.track)return;SCAN.torch=!SCAN.torch;try{await SCAN.track.applyConstraints({advanced:[{torch:SCAN.torch}]})}catch(e){}}
-function stopScan(){if(!SCAN)return;const S=SCAN;SCAN=null;S.stop=true;
+function stopScan(rester){if(!SCAN)return;const S=SCAN;SCAN=null;S.stop=true;
   try{S.reader&&S.reader.reset()}catch(e){}
   if(S.stream)S.stream.getTracks().forEach(t=>t.stop());
-  S.ov.remove();viewPan()}
+  S.ov.remove();if(!rester)viewPan()}
 async function refreshCount(){}
 async function login(){
   const b=document.querySelector('#app .btn');if(b){b.disabled=true;b.textContent='Connexion…'}
@@ -1326,6 +1782,13 @@ dialog::backdrop{background:rgba(20,24,33,.5)}
  <div class="mf"><button class="btn sec" onclick="$('dref').close()">Annuler</button><button class="btn red" id="rOk" onclick="confirmerRefus()">Refuser la déclaration</button></div>
 </dialog>
 
+<dialog id="ddeja" aria-labelledby="jTitre"><div class="mh"><h2 id="jTitre">RFI déjà créé</h2><div class="sub" id="jObj"></div></div>
+ <div class="mb"><label for="jSel">RFI qui couvre cette déclaration</label><select id="jSel" onchange="$('jAutre').hidden=this.value!=='*'"></select>
+ <input id="jAutre" hidden maxlength="200" placeholder="ex. RFI-xxx-GC-280-013 ou 280-013" style="margin-top:8px">
+ <div class="sub">La déclaration passe dans « RFI créé » ; l'ingénieur le voit sur son téléphone.</div><div class="err" id="jErr" role="alert"></div></div>
+ <div class="mf"><button class="btn sec" onclick="$('ddeja').close()">Annuler</button><button class="btn" id="jOk" onclick="confirmerDeja()">Valider</button></div>
+</dialog>
+
 <dialog id="vue" aria-label="Photo"><img id="vImg" alt=""><div class="bar"><button class="btn sec" id="vPrec" onclick="photo(-1)">Précédente</button><span id="vNb"></span><button class="btn sec" id="vSuiv" onclick="photo(1)">Suivante</button><button class="btn sec" onclick="$('vue').close()">Fermer</button></div></dialog>
 <div id="toast" role="status"></div>
 
@@ -1336,7 +1799,7 @@ const api=async(u,o)=>{const r=await fetch(u,o);if(r.status===401){location.href
 const post=(u,b)=>api(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
 const ST={recue:'À valider',rfi:'RFI créé',refusee:'Refusée'};
 const NOMS={ouvrage:'Ouvrage',ouvrage_nom:'Nom de l\'ouvrage',type:'Type',type_nom:'Type de travaux',objet:'Objet',localisation:'Localisation',date_souhaitee:'Date souhaitée',remarque:'Remarque',auteur:'Compte',auteur_nom:'Déclarée par',photos:'Photos',statut:'Statut'};
-let L=[],BRUT='',F='recue',SEL=null,GEN=false,TRI=['recu',-1],LISTES=null,ED=null,REF=null,VUE=0,tT;
+let L=[],BRUT='',F='recue',SEL=null,GEN=false,ADMIN=false,TRI=['recu',-1],LISTES=null,ED=null,REF=null,VUE=0,tT;
 const etroit=matchMedia('(max-width:980px)');
 const fd=s=>s?new Date(s).toLocaleString('fr-FR',{dateStyle:'short',timeStyle:'short'}):'';
 const jour=s=>s?s.split('-').reverse().join('/'):'';
@@ -1412,13 +1875,27 @@ function detail(){
     ${ph.length?`<h3>Photos (${ph.length})</h3><div class="phs${ph.length===1?' one':''}">${ph.map((p,i)=>`<button onclick="ouvrirPhoto(${i})" aria-label="Agrandir la photo ${i+1}"><img src="${src(d,p)}" alt="Photo ${i+1}" loading="lazy"></button>`).join('')}</div>`:''}
     ${(d.modifs||[]).length?`<h3>Historique des corrections</h3><ul class="hist">${d.modifs.slice().reverse().map(m=>`<li><div class="sub">${fd(m.le)} par ${esc(m.par)}${m.source==='terrain'?' (depuis le téléphone)':''}</div>${Object.entries(m.champs).filter(([k])=>!doublon(m.champs,k)).map(([k,[a,b]])=>`<div><b>${esc(NOMS[k]||k)} :</b> ${k==='photos'?`${(a||[]).length} → ${(b||[]).length}`:k==='statut'?`${esc(ST[a]||a)} → ${esc(ST[b]||b)}`:`${esc(a||'vide')} → ${esc(b||'vide')}`}</div>`).join('')}</li>`).join('')}</ul>`:''}
    </div>
-   <div class="df">${d.statut!=='rfi'&&GEN?'<button class="btn" onclick="creer()">Créer le RFI</button>':''}<button class="btn sec" onclick="modifier()">Modifier</button>
+   <div class="df">${d.statut!=='rfi'&&GEN?'<button class="btn" onclick="creer()">Créer le RFI</button>':''}${d.statut!=='rfi'?'<button class="btn sec" onclick="dejaCree()">RFI déjà créé</button>':''}<button class="btn sec" onclick="modifier()">Modifier</button>
+    ${ADMIN?'<button class="btn del" onclick="supprimerDecl()" title="Super admin : retire la déclaration (gardée dans la corbeille du PC)">Supprimer</button>':''}
     ${d.statut==='recue'?'<button class="btn del" onclick="refuser()">Refuser</button>':'<button class="btn sec" onclick="remettre()">Remettre à valider</button>'}</div>`;
 }
 function creer(){const d=trouver(SEL);
   const q=new URLSearchParams({sys:d.ouvrage,short:d.objet.replace(/\s+/g,' ').trim(),date:d.date_souhaitee||'',decl:d.id,decl_nom:d.auteur_nom});
   window.open('/?'+q.toString(),'_blank')}
+async function supprimerDecl(){const d=trouver(SEL);if(!d)return;
+  if(!confirm(`Supprimer la déclaration « ${d.objet} » de ${d.auteur_nom} ?\n\nElle disparaît de la liste et du téléphone de l'ingénieur. Elle reste gardée dans la corbeille du PC (dossier declarations\\_corbeille).`))return;
+  try{await post('/api/declarations/'+encodeURIComponent(d.id)+'/supprimer',{});toast('Déclaration supprimée');SEL=null;load()}catch(e){toast(e.message,true)}}
 async function remettre(){try{await post('/api/declarations/'+SEL,{statut:'recue'});toast('Déclaration remise à valider');load()}catch(e){toast(e.message,true)}}
+async function dejaCree(){const d=trouver(SEL);REF=d.id;$('jObj').textContent=d.objet;$('jErr').textContent='';$('jAutre').value='';
+  const sel=$('jSel');sel.innerHTML='<option value="">Chargement…</option>';$('jAutre').hidden=true;$('ddeja').showModal();
+  let reg=[];try{reg=(await api('/api/system/'+encodeURIComponent(d.ouvrage))).registre||[]}catch(e){}
+  sel.innerHTML=reg.map(r=>`<option value="${esc(r.name)}">${esc(r.code+'-'+String(r.num).padStart(3,'0'))}${r.date?' du '+esc(r.date):''} – ${esc(String(r.name).replace(/^RFI-[^_]*_/,''))}</option>`).join('')+'<option value="*">Autre (taper le numéro)…</option>';
+  if(!reg.length){sel.value='*';$('jAutre').hidden=false;$('jAutre').focus()}else sel.focus()}
+async function confirmerDeja(){const v=$('jSel').value==='*'?$('jAutre').value.trim():$('jSel').value;
+  if(!v){$('jErr').textContent='Choisissez le RFI ou tapez son numéro.';return}
+  $('jOk').disabled=true;
+  try{await post('/api/declarations/'+REF,{statut:'rfi',rfi:v});$('ddeja').close();toast('Déclaration validée : RFI déjà créé');load()}
+  catch(e){$('jErr').textContent=e.message}finally{$('jOk').disabled=false}}
 function refuser(){const d=trouver(SEL);REF=d.id;$('rObj').textContent=d.objet;$('rMotif').value='';$('rErr').textContent='';$('dref').showModal();$('rMotif').focus()}
 async function confirmerRefus(){$('rOk').disabled=true;
   try{await post('/api/declarations/'+REF,{statut:'refusee',motif:$('rMotif').value.trim()});$('dref').close();toast('Déclaration refusée');load()}
@@ -1464,7 +1941,7 @@ async function enregistrer(){
     $('dlg').close();toast('Déclaration enregistrée');load();
   }catch(e){$('eErr').textContent=e.message}finally{$('eOk').disabled=false}
 }
-api('/api/me').then(me=>{GEN=me.droits.includes('generateur');
+api('/api/me').then(me=>{GEN=me.droits.includes('generateur');ADMIN=!!me.admin;
   document.querySelectorAll('.gen').forEach(b=>b.style.display=GEN?'':'none');
   document.querySelectorAll('.adm').forEach(b=>b.style.display=me.admin?'':'none');load()}).catch(e=>toast(e.message,true));
 setInterval(load,30000);
